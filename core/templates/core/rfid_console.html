@@ -1,0 +1,181 @@
+{% extends 'core/base.html' %}
+
+{% block title %}RFID Scanner{% endblock %}
+{% block header %}RFID Scanner{% endblock %}
+{% block breadcrumb_current %}RFID Scanner{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <div>
+        <h2><svg class="icon"><use href="#icon-repeat"></use></svg> RFID Scanner</h2>
+        <div class="page-subtext">
+            Hardware transaction mode: scan borrower then item to borrow; scan item alone to return.
+            {% if rfid_reader_port %}Reader: {{ rfid_reader_port }} @ {{ rfid_reader_baud }} baud.{% endif %}
+            {% if not hardware_mode_enabled %}Manual fallback is currently enabled.{% endif %}
+        </div>
+    </div>
+</div>
+
+<div class="summary-grid rfid-summary-grid">
+    <div class="summary-card">
+        <div class="label">Latest UID</div>
+        <div class="value" id="rfid-latest-uid">Waiting</div>
+    </div>
+    <div class="summary-card">
+        <div class="label">Reader Status</div>
+        <div class="value" id="rfid-reader-status">{{ hardware_state.label }}</div>
+        <div class="muted" id="rfid-reader-detail">{{ hardware_state.message }}</div>
+    </div>
+    <div class="summary-card">
+        <div class="label">Match Type</div>
+        <div class="value" id="rfid-latest-type">-</div>
+    </div>
+    <div class="summary-card">
+        <div class="label">Record</div>
+        <div class="value" id="rfid-latest-label">No scan yet</div>
+    </div>
+    <div class="summary-card rfid-result-card" id="rfid-result-card">
+        <div class="label">Access Result</div>
+        <div class="value" id="rfid-latest-message">Waiting</div>
+        <div class="muted" id="rfid-latest-message-detail">Start the RFID listener</div>
+    </div>
+</div>
+
+<div class="table-container">
+    <div class="table-meta">
+        <div>
+            <strong>Recent Scans</strong>
+            <div class="muted">This list refreshes automatically while the page is open.</div>
+        </div>
+    </div>
+    <table class="rfid-scan-table">
+        <thead>
+            <tr>
+                <th scope="col">Time</th>
+                <th scope="col">UID</th>
+                <th scope="col">Type</th>
+                <th scope="col">Action</th>
+                <th scope="col">Record</th>
+                <th scope="col">Details</th>
+                <th scope="col">Source</th>
+            </tr>
+        </thead>
+        <tbody id="rfid-scan-rows">
+            {% for scan in scans %}
+            <tr class="{% if scan.access_result == 'granted' %}rfid-row-granted{% else %}rfid-row-denied{% endif %}">
+                <td>{{ scan.created_at }}</td>
+                <td>{{ scan.uid }}</td>
+                <td>{{ scan.type }}</td>
+                <td>{{ scan.access_result_label }}</td>
+                <td>{{ scan.label }}</td>
+                <td>{{ scan.detail }}{% if scan.program %} | {{ scan.program }}{% endif %}{% if scan.section %} | {{ scan.section }}{% endif %}</td>
+                <td>{{ scan.source }}</td>
+            </tr>
+            {% empty %}
+            <tr>
+                <td colspan="7"><div class="empty-state">No RFID scans yet.</div></td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>
+
+<script>
+(() => {
+    const recentUrl = "{% url 'rfid_recent_scans' %}";
+    const rows = document.getElementById('rfid-scan-rows');
+    const latestUid = document.getElementById('rfid-latest-uid');
+    const latestType = document.getElementById('rfid-latest-type');
+    const latestLabel = document.getElementById('rfid-latest-label');
+    const latestMessage = document.getElementById('rfid-latest-message');
+    const latestMessageDetail = document.getElementById('rfid-latest-message-detail');
+    const resultCard = document.getElementById('rfid-result-card');
+    const readerStatus = document.getElementById('rfid-reader-status');
+    const readerDetail = document.getElementById('rfid-reader-detail');
+
+    function escapeHtml(value) {
+        return String(value || '').replace(/[&<>"']/g, (character) => ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;',
+        }[character]));
+    }
+
+    function detailText(scan) {
+        return [scan.detail, scan.program, scan.section].filter(Boolean).join(' | ');
+    }
+
+    function renderHardware(hardware) {
+        if (!hardware) {
+            return;
+        }
+        readerStatus.textContent = hardware.label || 'Offline';
+        readerDetail.textContent = hardware.message || 'Start the RFID listener before using transactions.';
+    }
+
+    function setAccessResult(scan) {
+        const result = scan.access_result || 'denied';
+        const label = scan.access_result_label || (result === 'granted' ? 'Access Granted' : 'Access Denied');
+        resultCard.classList.toggle('access-granted', result === 'granted');
+        resultCard.classList.toggle('access-denied', result !== 'granted');
+        latestMessage.textContent = label;
+        latestMessageDetail.textContent = scan.message || scan.event_type || '-';
+    }
+
+    function render(scans, hardware) {
+        renderHardware(hardware);
+        if (!scans.length) {
+            rows.innerHTML = '<tr><td colspan="7"><div class="empty-state">No RFID scans yet.</div></td></tr>';
+            latestUid.textContent = 'Waiting';
+            latestType.textContent = '-';
+            latestLabel.textContent = 'No scan yet';
+            latestMessage.textContent = 'Waiting';
+            latestMessageDetail.textContent = 'Start the RFID listener';
+            resultCard.classList.remove('access-granted', 'access-denied');
+            return;
+        }
+
+        const latest = scans[0];
+        latestUid.textContent = latest.uid || '-';
+        latestType.textContent = latest.type || '-';
+        latestLabel.textContent = latest.label || '-';
+        setAccessResult(latest);
+
+        rows.innerHTML = scans.map((scan) => `
+            <tr class="${scan.access_result === 'granted' ? 'rfid-row-granted' : 'rfid-row-denied'}">
+                <td>${escapeHtml(scan.created_at)}</td>
+                <td>${escapeHtml(scan.uid)}</td>
+                <td>${escapeHtml(scan.type)}</td>
+                <td>${escapeHtml(scan.access_result_label || scan.event_type)}</td>
+                <td>${escapeHtml(scan.label)}</td>
+                <td>${escapeHtml(detailText(scan))}</td>
+                <td>${escapeHtml(scan.source)}</td>
+            </tr>
+        `).join('');
+    }
+
+    async function refreshScans() {
+        try {
+            const response = await fetch(recentUrl, {headers: {'Accept': 'application/json'}});
+            if (!response.ok) {
+                return;
+            }
+            const payload = await response.json();
+            if (payload.ok) {
+                render(payload.scans || [], payload.hardware);
+            }
+        } catch (error) {
+            latestMessage.textContent = 'Access Status Unknown';
+            latestMessageDetail.textContent = 'Unable to refresh RFID scans.';
+            resultCard.classList.remove('access-granted');
+            resultCard.classList.add('access-denied');
+        }
+    }
+
+    refreshScans();
+    window.setInterval(refreshScans, 2000);
+})();
+</script>
+{% endblock %}

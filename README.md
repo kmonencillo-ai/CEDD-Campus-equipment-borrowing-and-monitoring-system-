@@ -80,6 +80,10 @@ Create a backup from Admin Settings, or run:
 
 Backups are written to `backups/`, which is intentionally ignored by Git.
 
+## RFID Hardware
+
+The current hardware setup uses RFID with green/red LED and buzzer feedback. See `HARDWARE_RFID_SETUP.md` for wiring, upload, startup, testing commands, and the RFID readiness check.
+
 ## GitHub Safety
 
 Read `GITHUB_READY.md` before pushing. Confirm these are not staged:

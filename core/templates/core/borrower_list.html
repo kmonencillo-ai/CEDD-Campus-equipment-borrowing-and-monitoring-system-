@@ -48,6 +48,9 @@
             <tr>
                 <th scope="col">Full Name</th>
                 <th scope="col">School ID</th>
+                {% if can_manage_rfid_uid %}
+                    <th scope="col">RFID UID</th>
+                {% endif %}
                 <th scope="col">Program</th>
                 <th scope="col">Section</th>
                 <th scope="col">Status</th>
@@ -64,6 +67,9 @@
                     </div>
                 </td>
                 <td>{{ borrower.school_id }}</td>
+                {% if can_manage_rfid_uid %}
+                    <td>{{ borrower.rfid_uid|default:"-" }}</td>
+                {% endif %}
                 <td>{{ borrower.program|default:"-" }}</td>
                 <td>{{ borrower.section|default:"-" }}</td>
                 <td>
@@ -87,7 +93,7 @@
             </tr>
             {% empty %}
             <tr>
-                <td colspan="6">
+                <td colspan="{% if can_manage_rfid_uid %}7{% else %}6{% endif %}">
                     <div class="empty-state">No student records matched your search. Try a broader keyword or add a new student.</div>
                 </td>
             </tr>

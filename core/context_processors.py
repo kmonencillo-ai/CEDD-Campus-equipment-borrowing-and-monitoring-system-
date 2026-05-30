@@ -1,4 +1,5 @@
 from django.utils import timezone
+from django.conf import settings
 
 from .models import SystemSettings, Transaction, UserProfile
 
@@ -27,4 +28,5 @@ def system_settings(request):
         'is_admin_user': user_role == 'Admin',
         'global_overdue_count': overdue_count,
         'global_due_today_count': due_today_count,
+        'rfid_hardware_only_transactions': getattr(settings, 'RFID_HARDWARE_ONLY_TRANSACTIONS', True),
     }

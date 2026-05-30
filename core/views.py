@@ -1,6 +1,8 @@
 import csv
 import base64
 import hashlib
+import hmac
+import json
 from datetime import datetime, time, timedelta
 from functools import wraps
 from io import BytesIO, StringIO
@@ -18,16 +20,25 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
 from django.utils import timezone
-from django.utils.dateparse import parse_date
+from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.db.models import Count, Q
-from reportlab.graphics.barcode.qr import QrCodeWidget
-from reportlab.graphics.shapes import Drawing
-from reportlab.graphics import renderSVG
-
-from .models import Borrower, Item, Transaction, ActivityLog, MaintenanceRecord, NotificationLog, SystemSettings, UserProfile
+from django.db.models import Count, Q, Sum
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
+from .models import (
+    ActivityLog,
+    Borrower,
+    Item,
+    MaintenanceRecord,
+    NotificationLog,
+    RFIDScanLog,
+    SystemSettings,
+    Transaction,
+    UserProfile,
+    normalize_rfid_uid,
+)
 from .forms import (
     BorrowerForm,
     BorrowerSelfServiceLookupForm,
@@ -42,6 +53,13 @@ from .forms import (
     SelfProfileForm,
 )
 from .email_utils import send_borrow_receipt_email
+from .services import (
+    TransactionServiceError,
+    create_borrow_transaction,
+    get_default_due_time,
+    mark_overdue_transactions,
+    return_active_item_transaction,
+)
 from .telegram_utils import send_telegram_message
 
 
@@ -50,6 +68,13 @@ STAFF_ROLE = 'Staff'
 
 
 def build_qr_svg_data_uri(value, size=140):
+    try:
+        from reportlab.graphics.barcode.qr import QrCodeWidget
+        from reportlab.graphics.shapes import Drawing
+        from reportlab.graphics import renderSVG
+    except ImportError:
+        return ''
+
     qr = QrCodeWidget(value)
     bounds = qr.getBounds()
     width = bounds[2] - bounds[0]
@@ -174,6 +199,52 @@ def clear_login_failures(cache_key):
     cache.delete(cache_key)
 
 
+def get_login_user(username):
+    username = (username or '').strip()
+    if not username:
+        return None
+    return User.objects.filter(username__iexact=username).first()
+
+
+def is_account_locked(user):
+    if not user:
+        return False
+    profile = ensure_user_profile(user)
+    return profile.is_login_locked()
+
+
+def record_account_login_failure(user):
+    if not user:
+        return False
+
+    profile = ensure_user_profile(user)
+    lockout_limit = max(int(getattr(settings, 'ACCOUNT_LOCKOUT_ATTEMPTS', 5)), 0)
+    lockout_seconds = max(int(getattr(settings, 'ACCOUNT_LOCKOUT_WINDOW_SECONDS', 300)), 1)
+    now = timezone.now()
+
+    profile.failed_login_attempts += 1
+    profile.last_failed_login_at = now
+    locked = bool(lockout_limit and profile.failed_login_attempts >= lockout_limit)
+    if locked:
+        profile.locked_until = now + timedelta(seconds=lockout_seconds)
+
+    profile.save(update_fields=['failed_login_attempts', 'last_failed_login_at', 'locked_until', 'updated_at'])
+    return locked
+
+
+def clear_account_login_failures(user):
+    if not user:
+        return
+    profile = ensure_user_profile(user)
+    profile.clear_login_lock()
+    profile.save(update_fields=['failed_login_attempts', 'locked_until', 'last_failed_login_at', 'updated_at'])
+
+
+def log_login_failure(username, user=None, reason='Invalid credentials'):
+    safe_username = (username or '').strip()[:150] or 'unknown'
+    log_activity('Failed Login', f'Failed login for "{safe_username}": {reason}.', user)
+
+
 def get_filtered_querystring(request):
     querydict = request.GET.copy()
     querydict.pop('page', None)
@@ -195,6 +266,48 @@ def paginate_queryset(request, queryset, per_page=10):
 
 def get_system_settings():
     return SystemSettings.load()
+
+
+def get_rfid_hardware_state(settings_obj=None):
+    settings_obj = settings_obj or get_system_settings()
+    last_seen = settings_obj.rfid_reader_last_seen_at
+    timeout_seconds = max(int(getattr(settings, 'RFID_READER_ONLINE_SECONDS', 30)), 5)
+    age_seconds = None
+    online = False
+
+    if last_seen:
+        age_seconds = max(int((timezone.now() - last_seen).total_seconds()), 0)
+        online = (
+            age_seconds <= timeout_seconds
+            and (settings_obj.rfid_reader_status or '').startswith('listening')
+        )
+
+    if not settings_obj.rfid_reader_port:
+        label = 'Not configured'
+        message = 'Set the RFID COM port in System Settings or start with -RfidPort COM3.'
+    elif online:
+        label = 'Online'
+        message = f'RFID reader is listening in {settings_obj.rfid_reader_mode or "transaction"} mode.'
+    elif last_seen:
+        label = 'Offline'
+        message = f'RFID reader has not checked in for {age_seconds} seconds.'
+    else:
+        label = 'Offline'
+        message = 'Start the RFID listener before borrowing or returning items.'
+
+    return {
+        'configured': bool(settings_obj.rfid_reader_port),
+        'online': online,
+        'label': label,
+        'message': message,
+        'port': settings_obj.rfid_reader_port,
+        'baud': settings_obj.rfid_reader_baud,
+        'mode': settings_obj.rfid_reader_mode,
+        'raw_status': settings_obj.rfid_reader_status,
+        'last_seen_at': timezone.localtime(last_seen).strftime('%Y-%m-%d %H:%M:%S') if last_seen else '',
+        'age_seconds': age_seconds,
+        'timeout_seconds': timeout_seconds,
+    }
 
 
 def get_database_readiness():
@@ -280,6 +393,633 @@ def get_notification_readiness():
     }
 
 
+def request_allows_rfid_api(request):
+    if request.user.is_authenticated and user_has_role(request.user, {ADMIN_ROLE, STAFF_ROLE}):
+        return True
+
+    expected_token = getattr(settings, 'RFID_API_TOKEN', '')
+    provided_token = request.headers.get('X-RFID-Token') or request.POST.get('token', '')
+    return bool(expected_token and provided_token and hmac.compare_digest(expected_token, provided_token))
+
+
+def get_scan_payload(request):
+    if request.content_type == 'application/json':
+        try:
+            return json.loads(request.body.decode('utf-8') or '{}')
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return {}
+    return request.POST or request.GET
+
+
+def build_rfid_record_payload(uid, source=''):
+    normalized_uid = normalize_rfid_uid(uid)
+    if not normalized_uid:
+        return None, None, 'RFID UID is required.'
+
+    refresh_overdue_transactions()
+    borrower = Borrower.objects.filter(rfid_uid__iexact=normalized_uid, is_archived=False).first()
+    item = Item.objects.filter(rfid_uid__iexact=normalized_uid, is_archived=False).first()
+
+    if borrower:
+        active_transactions = list(
+            Transaction.objects.filter(
+                borrower=borrower,
+                status__in=['Borrowed', 'Overdue'],
+                item__is_archived=False,
+            )
+            .select_related('item')
+            .order_by('due_time', '-borrow_time')
+        )
+        overdue_transactions = [txn for txn in active_transactions if txn.status == 'Overdue']
+        settings_obj = get_system_settings()
+        borrow_limit = int(settings_obj.borrow_limit or 0)
+        active_count = len(active_transactions)
+        payload = {
+            'uid': normalized_uid,
+            'type': 'Borrower',
+            'label': borrower.full_name,
+            'detail': borrower.school_id,
+            'department': borrower.program or '',
+            'status': 'Active' if borrower.active_status else 'Suspended',
+            'borrower_id': borrower.pk,
+            'item_id': None,
+            'active_borrow_count': active_count,
+            'overdue_count': len(overdue_transactions),
+            'borrow_limit': borrow_limit,
+            'can_borrow': borrower.active_status and (not borrow_limit or active_count < borrow_limit),
+            'block_reasons': [
+                reason for reason in [
+                    'Borrower is suspended or inactive.' if not borrower.active_status else '',
+                    f'Borrow limit reached ({active_count}/{borrow_limit}).'
+                    if borrow_limit and active_count >= borrow_limit else '',
+                ]
+                if reason
+            ],
+            'active_borrows': [
+                {
+                    'transaction_id': txn.pk,
+                    'item_id': txn.item_id,
+                    'item_name': txn.item.item_name,
+                    'item_code': txn.item.item_code,
+                    'status': txn.status,
+                    'due_time': timezone.localtime(txn.due_time).isoformat() if txn.due_time else '',
+                    'days_overdue': txn.days_overdue,
+                }
+                for txn in active_transactions
+            ],
+        }
+        return payload, borrower, ''
+
+    if item:
+        active_transaction = Transaction.objects.filter(
+            item=item,
+            status__in=['Borrowed', 'Overdue'],
+            borrower__is_archived=False,
+        ).select_related('borrower').first()
+        payload = {
+            'uid': normalized_uid,
+            'type': 'Item',
+            'label': item.item_name,
+            'detail': item.item_code,
+            'status': item.status,
+            'borrower_id': active_transaction.borrower_id if active_transaction else None,
+            'item_id': item.pk,
+            'available': item.status == 'Available' and item.available_quantity > 0,
+            'available_quantity': item.available_quantity,
+            'total_quantity': item.total_quantity,
+            'active_transaction_id': active_transaction.pk if active_transaction else None,
+        }
+        return payload, item, ''
+
+    return {
+        'uid': normalized_uid,
+        'type': 'Unknown',
+        'label': 'Unassigned RFID tag',
+        'detail': 'Assign this UID to a student or item record.',
+        'status': 'Unassigned',
+        'borrower_id': None,
+        'item_id': None,
+        'enrollment_required': True,
+    }, None, ''
+
+
+def get_website_access_result(scan):
+    if scan.borrower:
+        return 'granted' if scan.borrower.active_status else 'denied'
+    if scan.item:
+        if scan.event_type in {'Borrowed', 'Returned', 'Enrolled'}:
+            return 'granted'
+        if scan.item.status == 'Available' and scan.item.available_quantity > 0:
+            return 'granted'
+        return 'denied'
+    return 'denied'
+
+
+def get_website_scan_message(scan, access_result):
+    message = scan.message or ''
+    if scan.borrower:
+        if access_result == 'granted':
+            return message if message.startswith('Access granted:') else f'Access granted: {scan.borrower.full_name} recognized.'
+        return message if message.startswith('Access denied:') else f'Access denied: {scan.borrower.full_name} is inactive.'
+    if scan.item:
+        if access_result == 'granted':
+            if scan.event_type in {'Borrowed', 'Returned'} and message:
+                return message if message.startswith('Access granted:') else f'Access granted: {message}'
+            return f'Access granted: {scan.item.item_name} is available.'
+        return message if message.startswith('Access denied:') else f'Access denied: {scan.item.item_name} is not available.'
+    return message if message.startswith('Access denied:') else 'Access denied: RFID UID not registered.'
+
+
+def serialize_rfid_scan(scan):
+    access_result = get_website_access_result(scan)
+    target = scan.borrower or scan.item
+    payload = {
+        'uid': scan.uid,
+        'type': scan.target_type,
+        'event_type': scan.event_type,
+        'access_result': access_result,
+        'access_result_label': 'Access Denied' if access_result == 'denied' else 'Access Granted',
+        'label': str(target) if target else 'Unassigned tag',
+        'detail': '',
+        'message': get_website_scan_message(scan, access_result),
+        'source': scan.source,
+        'created_at': timezone.localtime(scan.created_at).strftime('%Y-%m-%d %H:%M:%S'),
+        'transaction_id': scan.transaction_id,
+    }
+    if scan.borrower:
+        payload.update({
+            'label': scan.borrower.full_name,
+            'detail': scan.borrower.school_id,
+            'program': scan.borrower.program or '',
+            'section': scan.borrower.section or '',
+            'status': 'Active' if scan.borrower.active_status else 'Inactive',
+        })
+    elif scan.item:
+        payload.update({
+            'label': scan.item.item_name,
+            'detail': scan.item.item_code,
+            'status': scan.item.status,
+            'available_quantity': scan.item.available_quantity,
+            'total_quantity': scan.item.total_quantity,
+        })
+    else:
+        payload['message'] = get_website_scan_message(scan, access_result)
+    if scan.transaction:
+        payload['transaction'] = {
+            'id': scan.transaction_id,
+            'status': scan.transaction.status,
+            'borrower': scan.transaction.borrower.full_name,
+            'item': scan.transaction.item.item_name,
+        }
+    return payload
+
+
+def serialize_transaction_record(transaction_record):
+    return {
+        'transaction_id': transaction_record.pk,
+        'status': transaction_record.status,
+        'borrower': {
+            'id': transaction_record.borrower_id,
+            'name': transaction_record.borrower.full_name,
+            'school_id': transaction_record.borrower.school_id,
+            'rfid_uid': transaction_record.borrower.rfid_uid or '',
+        },
+        'item': {
+            'id': transaction_record.item_id,
+            'name': transaction_record.item.item_name,
+            'code': transaction_record.item.item_code,
+            'rfid_uid': transaction_record.item.rfid_uid or '',
+            'status': transaction_record.item.status,
+            'available_quantity': transaction_record.item.available_quantity,
+            'total_quantity': transaction_record.item.total_quantity,
+        },
+        'borrow_time': timezone.localtime(transaction_record.borrow_time).isoformat()
+        if transaction_record.borrow_time else '',
+        'due_time': timezone.localtime(transaction_record.due_time).isoformat()
+        if transaction_record.due_time else '',
+        'return_time': timezone.localtime(transaction_record.return_time).isoformat()
+        if transaction_record.return_time else '',
+        'borrowed_condition': transaction_record.borrowed_condition,
+        'returned_condition': transaction_record.returned_condition or '',
+        'notes': transaction_record.notes or '',
+        'processed_by': (
+            transaction_record.processed_by.get_full_name()
+            or transaction_record.processed_by.username
+        ) if transaction_record.processed_by else 'RFID hardware',
+    }
+
+
+def parse_rfid_due_time(value):
+    if not value:
+        return get_default_due_time()
+    due_time = parse_datetime(str(value))
+    if due_time is None:
+        return None
+    if timezone.is_naive(due_time):
+        due_time = timezone.make_aware(due_time)
+    return due_time
+
+
+def resolve_rfid_borrower(payload):
+    borrower_id = payload.get('borrower_id')
+    school_id = (payload.get('school_id') or '').strip()
+    uid = normalize_rfid_uid(
+        payload.get('borrower_uid')
+        or payload.get('borrower_rfid')
+        or payload.get('borrower_card')
+        or payload.get('uid')
+        or payload.get('rfid')
+        or payload.get('card')
+    )
+
+    borrowers = Borrower.objects.filter(is_archived=False)
+    if borrower_id:
+        return borrowers.filter(pk=borrower_id).first()
+    if school_id:
+        return borrowers.filter(school_id__iexact=school_id).first()
+    if uid:
+        return borrowers.filter(rfid_uid__iexact=uid).first()
+    return None
+
+
+def resolve_rfid_item(payload):
+    item_id = payload.get('item_id')
+    item_code = (payload.get('item_code') or '').strip()
+    uid = normalize_rfid_uid(
+        payload.get('item_uid')
+        or payload.get('item_rfid')
+        or payload.get('item_card')
+        or payload.get('uid')
+        or payload.get('rfid')
+        or payload.get('card')
+    )
+
+    items = Item.objects.filter(is_archived=False)
+    if item_id:
+        return items.filter(pk=item_id).first()
+    if item_code:
+        return items.filter(item_code__iexact=item_code).first()
+    if uid:
+        return items.filter(rfid_uid__iexact=uid).first()
+    return None
+
+
+def payload_has_borrower_rfid(payload):
+    return bool(normalize_rfid_uid(
+        payload.get('borrower_uid')
+        or payload.get('borrower_rfid')
+        or payload.get('borrower_card')
+        or payload.get('uid')
+        or payload.get('rfid')
+        or payload.get('card')
+    ))
+
+
+def payload_has_item_rfid(payload):
+    return bool(normalize_rfid_uid(
+        payload.get('item_uid')
+        or payload.get('item_rfid')
+        or payload.get('item_card')
+        or payload.get('uid')
+        or payload.get('rfid')
+        or payload.get('card')
+    ))
+
+
+def get_rfid_enrollment_target_type(payload):
+    requested_type = (payload.get('target_type') or payload.get('type') or '').strip().lower()
+    if requested_type in {'borrower', 'student'}:
+        return 'borrower'
+    if requested_type in {'item', 'equipment'}:
+        return 'item'
+    if payload.get('item_id') or payload.get('item_code'):
+        return 'item'
+    return 'borrower'
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def rfid_scan_api(request):
+    if not request_allows_rfid_api(request):
+        return JsonResponse({'ok': False, 'error': 'RFID scan access denied.'}, status=403)
+
+    payload = get_scan_payload(request)
+    uid = payload.get('uid') or payload.get('rfid') or payload.get('card')
+    source = (payload.get('source') or 'rfid-reader')[:100]
+    result, target, error = build_rfid_record_payload(uid, source=source)
+    if error:
+        return JsonResponse({'ok': False, 'error': error}, status=400)
+
+    raw_payload = dict(payload)
+    raw_payload.pop('token', None)
+
+    scan = RFIDScanLog.objects.create(
+        uid=result['uid'],
+        source=source,
+        target_type=result['type'],
+        event_type='Unknown' if result['type'] == 'Unknown' else 'Scan',
+        message='RFID UID not registered.' if result['type'] == 'Unknown' else '',
+        borrower=target if isinstance(target, Borrower) else None,
+        item=target if isinstance(target, Item) else None,
+        raw_payload=json.dumps(raw_payload, default=str)[:4000],
+        scanned_by=request.user if request.user.is_authenticated else None,
+    )
+    log_activity(
+        'RFID Scan',
+        f'RFID UID "{scan.uid}" scanned from {scan.source}; matched {scan.target_type}.',
+        request.user if request.user.is_authenticated else None,
+    )
+
+    return JsonResponse({
+        'ok': True,
+        'scan': serialize_rfid_scan(scan),
+        'record': result,
+    })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def rfid_transaction_api(request):
+    if not request_allows_rfid_api(request):
+        return JsonResponse({'ok': False, 'error': 'RFID transaction access denied.'}, status=403)
+
+    payload = get_scan_payload(request)
+    action = (payload.get('action') or 'auto').strip().lower()
+    source = (payload.get('source') or 'rfid-reader')[:100]
+    processed_by = request.user if request.user.is_authenticated else None
+    item = resolve_rfid_item(payload)
+    borrower = resolve_rfid_borrower(payload)
+
+    if action not in {'auto', 'borrow', 'return'}:
+        return JsonResponse({'ok': False, 'error': 'action must be auto, borrow, or return.'}, status=400)
+
+    hardware_only = manual_transactions_disabled()
+    if action == 'auto' and borrower and item:
+        action = 'borrow'
+    elif action == 'auto' and item:
+        action = 'return'
+
+    if action == 'auto':
+        uid = payload.get('uid') or payload.get('rfid') or payload.get('card') or payload.get('borrower_uid')
+        normalized_uid = normalize_rfid_uid(uid)
+        if normalized_uid:
+            RFIDScanLog.objects.create(
+                uid=normalized_uid,
+                source=source,
+                target_type='Borrower' if borrower else 'Unknown',
+                event_type='Waiting' if borrower else 'Unknown',
+                borrower=borrower,
+                message='Borrower tag accepted. Scan an item tag to borrow.'
+                if borrower else 'RFID UID not registered.',
+                raw_payload=json.dumps(dict(payload), default=str)[:4000],
+                scanned_by=processed_by,
+            )
+        return JsonResponse({
+            'ok': True,
+            'action': 'waiting_for_item',
+            'message': 'Borrower tag accepted. Scan an item tag to borrow.',
+            'borrower': {
+                'id': borrower.pk,
+                'name': borrower.full_name,
+                'school_id': borrower.school_id,
+            } if borrower else None,
+        })
+
+    if action == 'borrow':
+        if hardware_only and (not payload_has_borrower_rfid(payload) or not payload_has_item_rfid(payload)):
+            return JsonResponse({
+                'ok': False,
+                'error': 'Hardware-only borrowing requires borrower RFID UID and item RFID UID.',
+            }, status=400)
+        if not borrower:
+            return JsonResponse({'ok': False, 'error': 'Borrower RFID or school ID was not found.'}, status=404)
+        if not item:
+            return JsonResponse({'ok': False, 'error': 'Item RFID or item code was not found.'}, status=404)
+
+        due_time = parse_rfid_due_time(payload.get('due_time'))
+        if due_time is None:
+            return JsonResponse({'ok': False, 'error': 'due_time must be a valid ISO date-time.'}, status=400)
+        if due_time <= timezone.now():
+            return JsonResponse({'ok': False, 'error': 'due_time must be in the future.'}, status=400)
+
+        borrowed_condition = payload.get('borrowed_condition') or 'Good'
+        valid_conditions = {choice[0] for choice in Transaction.CONDITION_CHOICES}
+        if borrowed_condition not in valid_conditions:
+            return JsonResponse({'ok': False, 'error': 'Invalid borrowed_condition.'}, status=400)
+
+        try:
+            transaction_record = create_borrow_transaction(
+                borrower,
+                item,
+                due_time=due_time,
+                borrowed_condition=borrowed_condition,
+                notes=payload.get('notes') or '',
+                processed_by=processed_by,
+                source=source,
+            )
+        except TransactionServiceError as exc:
+            if item:
+                RFIDScanLog.objects.create(
+                    uid=item.rfid_uid or normalize_rfid_uid(payload.get('item_uid') or payload.get('uid') or ''),
+                    source=source,
+                    target_type='Item',
+                    event_type='Blocked',
+                    borrower=borrower,
+                    item=item,
+                    message=exc.message[:255],
+                    raw_payload=json.dumps(dict(payload), default=str)[:4000],
+                    scanned_by=processed_by,
+                )
+            return JsonResponse({'ok': False, 'error': exc.message, 'code': exc.code}, status=409)
+
+        RFIDScanLog.objects.create(
+            uid=item.rfid_uid or normalize_rfid_uid(payload.get('item_uid') or payload.get('uid') or '') or '',
+            source=source,
+            target_type='Item',
+            event_type='Borrowed',
+            borrower=borrower,
+            item=item,
+            transaction=transaction_record,
+            message=f'Borrowed {item.item_name} to {borrower.full_name}.'[:255],
+            raw_payload=json.dumps(dict(payload), default=str)[:4000],
+            scanned_by=processed_by,
+        )
+
+        return JsonResponse({
+            'ok': True,
+            'action': 'borrow',
+            'transaction': serialize_transaction_record(transaction_record),
+        }, status=201)
+
+    if not item:
+        return JsonResponse({'ok': False, 'error': 'Item RFID or item code was not found.'}, status=404)
+    if hardware_only and not payload_has_item_rfid(payload):
+        return JsonResponse({
+            'ok': False,
+            'error': 'Hardware-only returns require an item RFID UID.',
+        }, status=400)
+
+    returned_condition = payload.get('returned_condition') or 'Good'
+    valid_conditions = {choice[0] for choice in Transaction.CONDITION_CHOICES}
+    if returned_condition not in valid_conditions:
+        return JsonResponse({'ok': False, 'error': 'Invalid returned_condition.'}, status=400)
+    notes = payload.get('notes') or ''
+    if returned_condition in {'Damaged', 'Lost'} and not notes.strip():
+        return JsonResponse({'ok': False, 'error': 'notes are required for damaged or lost returns.'}, status=400)
+
+    try:
+        transaction_record = return_active_item_transaction(
+            item,
+            returned_condition=returned_condition,
+            notes=notes,
+            processed_by=processed_by,
+            source=source,
+        )
+    except TransactionServiceError as exc:
+        if item:
+            RFIDScanLog.objects.create(
+                uid=item.rfid_uid or normalize_rfid_uid(payload.get('item_uid') or payload.get('uid') or '') or '',
+                source=source,
+                target_type='Item',
+                event_type='Blocked',
+                item=item,
+                message=exc.message[:255],
+                raw_payload=json.dumps(dict(payload), default=str)[:4000],
+                scanned_by=processed_by,
+            )
+        return JsonResponse({'ok': False, 'error': exc.message, 'code': exc.code}, status=409)
+
+    RFIDScanLog.objects.create(
+        uid=item.rfid_uid or normalize_rfid_uid(payload.get('item_uid') or payload.get('uid') or '') or '',
+        source=source,
+        target_type='Item',
+        event_type='Returned',
+        borrower=transaction_record.borrower,
+        item=item,
+        transaction=transaction_record,
+        message=f'Returned {item.item_name} from {transaction_record.borrower.full_name}.'[:255],
+        raw_payload=json.dumps(dict(payload), default=str)[:4000],
+        scanned_by=processed_by,
+    )
+
+    return JsonResponse({
+        'ok': True,
+        'action': 'return',
+        'transaction': serialize_transaction_record(transaction_record),
+    })
+
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def rfid_enroll_api(request):
+    if not request_allows_rfid_api(request):
+        return JsonResponse({'ok': False, 'error': 'RFID enrollment access denied.'}, status=403)
+
+    payload = get_scan_payload(request)
+    uid = normalize_rfid_uid(payload.get('uid') or payload.get('rfid') or payload.get('card'))
+    target_type = get_rfid_enrollment_target_type(payload)
+    borrower_id = payload.get('borrower_id')
+    school_id = (payload.get('school_id') or '').strip()
+    item_id = payload.get('item_id')
+    item_code = (payload.get('item_code') or '').strip()
+    replace_existing = str(payload.get('replace', '')).lower() in {'1', 'true', 'yes'}
+
+    if not uid:
+        return JsonResponse({'ok': False, 'error': 'RFID UID is required.'}, status=400)
+
+    if Borrower.objects.filter(rfid_uid__iexact=uid).exists() or Item.objects.filter(rfid_uid__iexact=uid).exists():
+        return JsonResponse({'ok': False, 'error': 'This RFID tag is already assigned.'}, status=409)
+
+    if target_type == 'item':
+        if not item_id and not item_code:
+            return JsonResponse({'ok': False, 'error': 'item_id or item_code is required.'}, status=400)
+
+        item_qs = Item.objects.filter(is_archived=False)
+        item = item_qs.filter(pk=item_id).first() if item_id else item_qs.filter(item_code__iexact=item_code).first()
+        if not item:
+            return JsonResponse({'ok': False, 'error': 'Item was not found.'}, status=404)
+        if item.rfid_uid and not replace_existing:
+            return JsonResponse({
+                'ok': False,
+                'error': 'This item already has an RFID tag. Send replace=true to replace it.',
+            }, status=409)
+
+        previous_uid = item.rfid_uid or ''
+        item.rfid_uid = uid
+        item.full_clean()
+        item.save(update_fields=['rfid_uid', 'updated_at'])
+        description = f'RFID UID "{uid}" enrolled to item "{item.item_name}" ({item.item_code}).'
+        if previous_uid:
+            description += f' Previous UID was "{previous_uid}".'
+        log_activity(
+            'RFID Enrollment',
+            description,
+            request.user if request.user.is_authenticated else None,
+        )
+    else:
+        if not borrower_id and not school_id:
+            return JsonResponse({'ok': False, 'error': 'borrower_id or school_id is required.'}, status=400)
+
+        borrower_qs = Borrower.objects.filter(is_archived=False)
+        borrower = (
+            borrower_qs.filter(pk=borrower_id).first()
+            if borrower_id
+            else borrower_qs.filter(school_id__iexact=school_id).first()
+        )
+        if not borrower:
+            return JsonResponse({'ok': False, 'error': 'Borrower was not found.'}, status=404)
+        if borrower.rfid_uid and not replace_existing:
+            return JsonResponse({
+                'ok': False,
+                'error': 'This borrower already has an RFID tag. Send replace=true to replace it.',
+            }, status=409)
+
+        previous_uid = borrower.rfid_uid or ''
+        borrower.rfid_uid = uid
+        borrower.full_clean()
+        borrower.save(update_fields=['rfid_uid', 'updated_at'])
+        description = f'RFID UID "{uid}" enrolled to borrower "{borrower.full_name}".'
+        if previous_uid:
+            description += f' Previous UID was "{previous_uid}".'
+        log_activity(
+            'RFID Enrollment',
+            description,
+            request.user if request.user.is_authenticated else None,
+        )
+
+    result, _, _ = build_rfid_record_payload(uid)
+    return JsonResponse({'ok': True, 'record': result})
+
+
+@staff_or_admin_required
+def rfid_recent_scans(request):
+    settings_obj = get_system_settings()
+    scans = RFIDScanLog.objects.select_related('borrower', 'item', 'transaction__borrower', 'transaction__item')[:12]
+    return JsonResponse({
+        'ok': True,
+        'scans': [serialize_rfid_scan(scan) for scan in scans],
+        'hardware': get_rfid_hardware_state(settings_obj),
+    })
+
+
+@staff_or_admin_required
+def rfid_console(request):
+    scans = RFIDScanLog.objects.select_related('borrower', 'item', 'transaction__borrower', 'transaction__item')[:12]
+    settings_obj = get_system_settings()
+    hardware_state = get_rfid_hardware_state(settings_obj)
+    return render(request, 'core/rfid_console.html', {
+        'scans': [serialize_rfid_scan(scan) for scan in scans],
+        'rfid_reader_port': settings_obj.rfid_reader_port,
+        'rfid_reader_baud': settings_obj.rfid_reader_baud,
+        'hardware_mode_enabled': manual_transactions_disabled(),
+        'hardware_state': hardware_state,
+    })
+
+
+def manual_transactions_disabled():
+    return bool(getattr(settings, 'RFID_HARDWARE_ONLY_TRANSACTIONS', True))
+
+
 def public_item_availability(request):
     search = request.GET.get('search', '').strip()
     status = request.GET.get('status', '').strip()
@@ -309,8 +1049,11 @@ def public_item_availability(request):
 
     summary = {
         'total': items.count(),
-        'available': items.filter(status='Available').count(),
-        'borrowed': items.filter(status='Borrowed').count(),
+        'available': sum(item.available_quantity for item in items),
+        'borrowed': Transaction.objects.filter(
+            item__in=items,
+            status__in=['Borrowed', 'Overdue'],
+        ).count(),
         'maintenance': items.filter(status='Maintenance').count(),
     }
     items, item_total, querystring = paginate_queryset(request, items, per_page=12)
@@ -377,19 +1120,7 @@ def public_borrower_lookup(request):
 
 
 def refresh_overdue_transactions():
-    now = timezone.now()
-    overdue_transactions = Transaction.objects.filter(
-        status='Borrowed',
-        due_time__isnull=False,
-        due_time__lt=now,
-    ).select_related('item')
-
-    for transaction in overdue_transactions:
-        transaction.status = 'Overdue'
-        transaction.save(update_fields=['status'])
-        if transaction.item.status != 'Borrowed':
-            transaction.item.status = 'Borrowed'
-            transaction.item.save(update_fields=['status'])
+    return mark_overdue_transactions()
 
 
 def build_report_queryset(request):
@@ -458,9 +1189,9 @@ def build_inventory_summary():
         Item.objects.filter(is_archived=False)
         .values('category')
         .annotate(
-            total=Count('id'),
-            available=Count('id', filter=Q(status='Available')),
-            borrowed=Count('id', filter=Q(status='Borrowed')),
+            total=Sum('total_quantity'),
+            available=Sum('available_quantity'),
+            borrowed=Count('transaction', filter=Q(transaction__status__in=['Borrowed', 'Overdue'])),
             maintenance=Count('id', filter=Q(status='Maintenance')),
         )
         .order_by('category')
@@ -498,7 +1229,8 @@ def build_dashboard_context():
     refresh_overdue_transactions()
 
     total_borrowers = Borrower.objects.filter(is_archived=False).count()
-    total_items = Item.objects.filter(is_archived=False).count()
+    active_items = Item.objects.filter(is_archived=False)
+    total_items = sum(item.total_quantity for item in active_items)
     maintenance_items = Item.objects.filter(is_archived=False, status='Maintenance').count()
     active_transactions = Transaction.objects.filter(
         borrower__is_archived=False,
@@ -575,6 +1307,7 @@ def export_transactions_csv(transactions):
         'Item',
         'Item Code',
         'Status',
+        'Processed By',
         'Borrow Time',
         'Due Time',
         'Return Time',
@@ -587,6 +1320,8 @@ def export_transactions_csv(transactions):
             transaction.item.item_name,
             transaction.item.item_code,
             transaction.status,
+            transaction.processed_by.get_full_name() or transaction.processed_by.username
+            if transaction.processed_by else 'RFID hardware',
             timezone.localtime(transaction.borrow_time).strftime('%Y-%m-%d %H:%M'),
             timezone.localtime(transaction.due_time).strftime('%Y-%m-%d %H:%M') if transaction.due_time else '',
             timezone.localtime(transaction.return_time).strftime('%Y-%m-%d %H:%M') if transaction.return_time else '',
@@ -775,10 +1510,16 @@ def login_view(request):
         request.session.pop('login_next_url', None)
 
     if request.method == 'POST':
-        login_cache_key = get_login_rate_limit_key(request, request.POST.get('username', ''))
+        posted_username = request.POST.get('username', '')
+        login_cache_key = get_login_rate_limit_key(request, posted_username)
+        login_user = get_login_user(posted_username)
 
         if is_login_rate_limited(login_cache_key):
+            log_login_failure(posted_username, login_user, 'rate limit reached')
             form.add_error(None, "Too many failed login attempts. Please wait a few minutes before trying again.")
+        elif is_account_locked(login_user):
+            log_login_failure(posted_username, login_user, 'account locked')
+            form.add_error(None, "This account is temporarily locked after repeated failed login attempts.")
         elif form.is_valid():
             user = form.get_user()
             profile = ensure_user_profile(user)
@@ -786,15 +1527,21 @@ def login_view(request):
 
             if profile.role not in {ADMIN_ROLE, STAFF_ROLE}:
                 record_login_failure(login_cache_key)
+                record_account_login_failure(user)
+                log_login_failure(posted_username, user, 'non-staff account')
                 messages.error(request, "Only staff and admin accounts can access the system.")
             elif not user.is_active:
                 record_login_failure(login_cache_key)
+                log_login_failure(posted_username, user, 'inactive account')
                 messages.error(request, "This account is inactive.")
             elif selected_role and profile.role != selected_role:
                 record_login_failure(login_cache_key)
+                record_account_login_failure(user)
+                log_login_failure(posted_username, user, 'wrong role selected')
                 form.add_error(None, f'This account is registered as {profile.role}. Please choose {profile.role} Access.')
             else:
                 clear_login_failures(login_cache_key)
+                clear_account_login_failures(user)
                 login(request, user)
                 if form.cleaned_data.get('remember_me'):
                     request.session.set_expiry(60 * 60 * 24 * 14)
@@ -805,6 +1552,9 @@ def login_view(request):
                 return redirect(redirect_to)
         else:
             record_login_failure(login_cache_key)
+            log_login_failure(posted_username, login_user, 'invalid credentials')
+            if record_account_login_failure(login_user):
+                log_activity('Account Locked', f'User "{login_user.username}" was locked after failed login attempts.', login_user)
 
     return render(request, 'core/login.html', {
         'form': form,
@@ -874,6 +1624,7 @@ def dashboard(request):
 
 @staff_or_admin_required
 def borrower_list(request):
+    can_manage_rfid_uid = user_has_role(request.user, {ADMIN_ROLE})
     search = request.GET.get('search', '').strip()
     status = request.GET.get('status', '').strip()
     borrowers = Borrower.objects.filter(is_archived=False).annotate(
@@ -885,6 +1636,7 @@ def borrower_list(request):
         borrowers = borrowers.filter(
             Q(full_name__icontains=search)
             | Q(school_id__icontains=search)
+            | Q(rfid_uid__icontains=search)
             | Q(email__icontains=search)
             | Q(program__icontains=search)
             | Q(section__icontains=search)
@@ -907,11 +1659,13 @@ def borrower_list(request):
         'querystring': querystring,
         'search_query': search,
         'selected_status': status,
+        'can_manage_rfid_uid': can_manage_rfid_uid,
     })
 
 
 @staff_or_admin_required
 def borrower_detail(request, pk):
+    can_manage_rfid_uid = user_has_role(request.user, {ADMIN_ROLE})
     borrower = get_object_or_404(Borrower, pk=pk, is_archived=False)
     status = request.GET.get('status', '').strip()
     transactions = Transaction.objects.select_related('item').filter(
@@ -933,6 +1687,7 @@ def borrower_detail(request, pk):
         'active_count': Transaction.objects.filter(borrower=borrower, status__in=['Borrowed', 'Overdue']).count(),
         'returned_count': Transaction.objects.filter(borrower=borrower, status='Returned').count(),
         'overdue_count': Transaction.objects.filter(borrower=borrower, status='Overdue').count(),
+        'can_manage_rfid_uid': can_manage_rfid_uid,
     })
 
 
@@ -945,6 +1700,7 @@ def borrower_archive_list(request):
         borrowers = borrowers.filter(
             Q(full_name__icontains=search)
             | Q(school_id__icontains=search)
+            | Q(rfid_uid__icontains=search)
             | Q(email__icontains=search)
             | Q(program__icontains=search)
             | Q(section__icontains=search)
@@ -961,25 +1717,33 @@ def borrower_archive_list(request):
 
 @staff_required
 def borrower_create(request):
-    form = BorrowerForm(request.POST or None)
+    can_manage_rfid_uid = user_has_role(request.user, {ADMIN_ROLE})
+    form = BorrowerForm(request.POST or None, include_rfid_uid=can_manage_rfid_uid)
     if form.is_valid():
         borrower = form.save()
         log_activity('Add Borrower', f'Borrower "{borrower.full_name}" was added.', request.user)
         messages.success(request, "Borrower added successfully.")
         return redirect('borrower_list')
-    return render(request, 'core/borrower_form.html', {'form': form})
+    return render(request, 'core/borrower_form.html', {
+        'form': form,
+        'can_manage_rfid_uid': can_manage_rfid_uid,
+    })
 
 
 @staff_required
 def borrower_edit(request, pk):
+    can_manage_rfid_uid = user_has_role(request.user, {ADMIN_ROLE})
     borrower = get_object_or_404(Borrower, pk=pk, is_archived=False)
-    form = BorrowerForm(request.POST or None, instance=borrower)
+    form = BorrowerForm(request.POST or None, instance=borrower, include_rfid_uid=can_manage_rfid_uid)
     if form.is_valid():
         borrower = form.save()
         log_activity('Edit Borrower', f'Borrower "{borrower.full_name}" was updated.', request.user)
         messages.success(request, "Borrower updated successfully.")
         return redirect('borrower_list')
-    return render(request, 'core/borrower_form.html', {'form': form})
+    return render(request, 'core/borrower_form.html', {
+        'form': form,
+        'can_manage_rfid_uid': can_manage_rfid_uid,
+    })
 
 
 @staff_required
@@ -1049,6 +1813,7 @@ def borrower_purge(request, pk):
 
 @staff_required
 def item_list(request):
+    can_manage_rfid_uid = user_has_role(request.user, {ADMIN_ROLE})
     search = request.GET.get('search', '').strip()
     status = request.GET.get('status', '').strip()
     category = request.GET.get('category', '').strip()
@@ -1065,6 +1830,7 @@ def item_list(request):
     if search:
         items = items.filter(
             Q(item_code__icontains=search)
+            | Q(rfid_uid__icontains=search)
             | Q(item_name__icontains=search)
             | Q(category__icontains=search)
             | Q(description__icontains=search)
@@ -1096,6 +1862,7 @@ def item_list(request):
         'selected_category': category,
         'selected_sort': sort,
         'categories': categories,
+        'can_manage_rfid_uid': can_manage_rfid_uid,
     })
 
 
@@ -1116,6 +1883,7 @@ def item_qr_labels(request):
     if search:
         items = items.filter(
             Q(item_code__icontains=search)
+            | Q(rfid_uid__icontains=search)
             | Q(item_name__icontains=search)
             | Q(category__icontains=search)
         )
@@ -1151,6 +1919,7 @@ def item_archive_list(request):
     if search:
         items = items.filter(
             Q(item_code__icontains=search)
+            | Q(rfid_uid__icontains=search)
             | Q(item_name__icontains=search)
             | Q(category__icontains=search)
             | Q(description__icontains=search)
@@ -1167,7 +1936,8 @@ def item_archive_list(request):
 
 @staff_required
 def item_create(request):
-    form = ItemForm(request.POST or None)
+    can_manage_rfid_uid = user_has_role(request.user, {ADMIN_ROLE})
+    form = ItemForm(request.POST or None, include_rfid_uid=can_manage_rfid_uid)
     if form.is_valid():
         item = form.save()
         maintenance_notes = form.cleaned_data.get('maintenance_notes', '').strip()
@@ -1182,14 +1952,18 @@ def item_create(request):
         log_activity('Add Item', f'Item "{item.item_name}" was added.', request.user)
         messages.success(request, "Item added successfully.")
         return redirect('item_list')
-    return render(request, 'core/item_form.html', {'form': form})
+    return render(request, 'core/item_form.html', {
+        'form': form,
+        'can_manage_rfid_uid': can_manage_rfid_uid,
+    })
 
 
 @staff_required
 def item_edit(request, pk):
+    can_manage_rfid_uid = user_has_role(request.user, {ADMIN_ROLE})
     item = get_object_or_404(Item, pk=pk, is_archived=False)
     previous_status = item.status
-    form = ItemForm(request.POST or None, instance=item)
+    form = ItemForm(request.POST or None, instance=item, include_rfid_uid=can_manage_rfid_uid)
     if form.is_valid():
         item = form.save()
         maintenance_notes = form.cleaned_data.get('maintenance_notes', '').strip()
@@ -1204,7 +1978,10 @@ def item_edit(request, pk):
         log_activity('Edit Item', f'Item "{item.item_name}" was updated.', request.user)
         messages.success(request, "Item updated successfully.")
         return redirect('item_list')
-    return render(request, 'core/item_form.html', {'form': form})
+    return render(request, 'core/item_form.html', {
+        'form': form,
+        'can_manage_rfid_uid': can_manage_rfid_uid,
+    })
 
 
 @staff_required
@@ -1277,7 +2054,20 @@ def item_purge(request, pk):
 
 @staff_required
 def borrow_item(request):
-    form = TransactionForm(request.POST or None)
+    if manual_transactions_disabled():
+        messages.error(request, "Manual borrowing is disabled. Use the RFID reader: scan borrower then item.")
+        return redirect('rfid_console')
+
+    initial = {}
+    if request.method == 'GET':
+        borrower_id = request.GET.get('borrower')
+        item_id = request.GET.get('item')
+        if borrower_id:
+            initial['borrower'] = borrower_id
+        if item_id:
+            initial['item'] = item_id
+
+    form = TransactionForm(request.POST or None, initial=initial)
 
     if form.is_valid():
         try:
@@ -1295,7 +2085,7 @@ def borrow_item(request):
                     form.add_error('borrower', "Inactive borrowers cannot borrow items.")
                     raise ValueError("inactive borrower")
 
-                if item.status != 'Available':
+                if item.status != 'Available' or item.available_quantity < 1:
                     form.add_error('item', "This item is no longer available for borrowing.")
                     raise ValueError("unavailable item")
 
@@ -1314,13 +2104,15 @@ def borrow_item(request):
                 new_transaction = form.save(commit=False)
                 new_transaction.borrower = borrower
                 new_transaction.item = item
+                new_transaction.processed_by = request.user
                 new_transaction.status = 'Borrowed'
                 new_transaction.borrow_time = timezone.now()
                 new_transaction.return_time = None
                 new_transaction.save()
 
-                item.status = 'Borrowed'
-                item.save(update_fields=['status'])
+                item.available_quantity = max(item.available_quantity - 1, 0)
+                item.sync_status_from_quantity()
+                item.save(update_fields=['available_quantity', 'status'])
                 transaction_obj = new_transaction
 
         except IntegrityError:
@@ -1398,6 +2190,10 @@ def borrow_item(request):
 
 @staff_required
 def return_list(request):
+    if manual_transactions_disabled():
+        messages.error(request, "Manual return lookup is disabled. Use the RFID reader: scan the borrowed item tag.")
+        return redirect('rfid_console')
+
     refresh_overdue_transactions()
     search = request.GET.get('search', '').strip()
     status = request.GET.get('status', '').strip()
@@ -1411,8 +2207,10 @@ def return_list(request):
         borrowed_transactions = borrowed_transactions.filter(
             Q(borrower__full_name__icontains=search)
             | Q(borrower__school_id__icontains=search)
+            | Q(borrower__rfid_uid__icontains=search)
             | Q(item__item_name__icontains=search)
             | Q(item__item_code__icontains=search)
+            | Q(item__rfid_uid__icontains=search)
         )
 
     if status in {'Borrowed', 'Overdue'}:
@@ -1430,6 +2228,10 @@ def return_list(request):
 
 @staff_required
 def return_item(request, pk):
+    if manual_transactions_disabled():
+        messages.error(request, "Manual returns are disabled. Use the RFID reader: scan the borrowed item tag.")
+        return redirect('rfid_console')
+
     transaction_record = get_object_or_404(
         Transaction.objects.select_related('borrower', 'item'),
         pk=pk,
@@ -1466,12 +2268,9 @@ def return_item(request, pk):
                 locked_transaction.return_time = timezone.now()
                 locked_transaction.save(update_fields=['returned_condition', 'notes', 'status', 'return_time'])
 
-                locked_item.status = 'Available'
-                locked_item.save(update_fields=['status'])
-
                 if locked_transaction.returned_condition == 'Damaged':
                     locked_item.status = 'Maintenance'
-                    locked_item.save(update_fields=['status'])
+                    locked_item.available_quantity = 0
                     MaintenanceRecord.objects.create(
                         item=locked_item,
                         reported_by=request.user,
@@ -1479,6 +2278,18 @@ def return_item(request, pk):
                         new_status='Maintenance',
                         notes=locked_transaction.notes or 'Returned in damaged condition.',
                     )
+                    locked_item.save(update_fields=['available_quantity', 'status'])
+                elif locked_transaction.returned_condition == 'Lost':
+                    locked_item.status = 'Retired'
+                    locked_item.available_quantity = 0
+                    locked_item.save(update_fields=['available_quantity', 'status'])
+                else:
+                    locked_item.available_quantity = min(
+                        locked_item.available_quantity + 1,
+                        locked_item.total_quantity,
+                    )
+                    locked_item.sync_status_from_quantity()
+                    locked_item.save(update_fields=['available_quantity', 'status'])
         except Transaction.DoesNotExist:
             messages.error(request, "This transaction no longer exists.")
             return redirect('return_list')
@@ -1561,8 +2372,10 @@ def transaction_list(request):
         transactions = transactions.filter(
             Q(borrower__full_name__icontains=search)
             | Q(borrower__school_id__icontains=search)
+            | Q(borrower__rfid_uid__icontains=search)
             | Q(item__item_name__icontains=search)
             | Q(item__item_code__icontains=search)
+            | Q(item__rfid_uid__icontains=search)
             | Q(notes__icontains=search)
         )
 
@@ -1797,6 +2610,15 @@ def system_settings_view(request):
         'database_readiness': get_database_readiness(),
         'notification_readiness': get_notification_readiness(),
         'recent_backups': get_recent_backups(),
+        'hardware_indicators': {
+            'green_led_pin': 'D5',
+            'red_led_pin': 'D4',
+            'buzzer_pin': 'D6',
+            'granted_signal': 'Green LED + short beep',
+            'denied_signal': 'Red LED + long beep',
+            'reader_port': settings_obj.rfid_reader_port or 'COM3',
+            'baud': settings_obj.rfid_reader_baud,
+        },
     })
 
 
@@ -1890,7 +2712,7 @@ def run_notification_check(request):
 
 @staff_or_admin_required
 def profile_view(request):
-    form = SelfProfileForm(request.POST or None, instance=request.user)
+    form = SelfProfileForm(request.POST or None, request.FILES or None, instance=request.user)
 
     if form.is_valid():
         updated_user = form.save()

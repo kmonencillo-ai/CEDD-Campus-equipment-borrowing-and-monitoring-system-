@@ -75,6 +75,9 @@
         <thead>
             <tr>
                 <th scope="col">Item Code</th>
+                {% if can_manage_rfid_uid %}
+                    <th scope="col">RFID UID</th>
+                {% endif %}
                 <th scope="col">Item Name</th>
                 <th scope="col">Category</th>
                 <th scope="col">Description</th>
@@ -86,6 +89,9 @@
             {% for item in items %}
             <tr>
                 <td>{{ item.item_code }}</td>
+                {% if can_manage_rfid_uid %}
+                    <td>{{ item.rfid_uid|default:"-" }}</td>
+                {% endif %}
                 <td>{{ item.item_name }}</td>
                 <td>{{ item.category }}</td>
                 <td>{{ item.description|default:"-" }}</td>
@@ -108,7 +114,7 @@
             </tr>
             {% empty %}
             <tr>
-                <td colspan="6">
+                <td colspan="{% if can_manage_rfid_uid %}7{% else %}6{% endif %}">
                     <div class="empty-state">No items matched your filters. Try another search or add equipment to the inventory.</div>
                 </td>
             </tr>

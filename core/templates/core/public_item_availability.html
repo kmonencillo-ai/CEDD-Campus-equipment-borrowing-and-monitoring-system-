@@ -208,9 +208,17 @@
 
         .filter-form {
             display: grid;
-            grid-template-columns: minmax(220px, 1.5fr) minmax(180px, 1fr) minmax(180px, 1fr) auto auto;
+            grid-template-columns: minmax(280px, 1.5fr) repeat(2, minmax(180px, 1fr)) auto auto;
             gap: 14px;
             align-items: end;
+        }
+
+        .filter-form .form-group {
+            min-width: 0;
+        }
+
+        .filter-form .btn {
+            white-space: nowrap;
         }
 
         .form-group label {

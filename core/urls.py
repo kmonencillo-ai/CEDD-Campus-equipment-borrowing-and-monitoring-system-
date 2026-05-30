@@ -28,6 +28,11 @@ from .views import (
     public_borrower_lookup,
     public_item_detail,
     run_notification_check,
+    rfid_enroll_api,
+    rfid_console,
+    rfid_recent_scans,
+    rfid_scan_api,
+    rfid_transaction_api,
 )
 
 urlpatterns = [
@@ -55,6 +60,11 @@ urlpatterns = [
     path('items/purge/<int:pk>/', item_purge, name='item_purge'),
 
     path('borrow/', borrow_item, name='borrow_item'),
+    path('rfid/api/scan/', rfid_scan_api, name='rfid_scan_api'),
+    path('rfid/api/transaction/', rfid_transaction_api, name='rfid_transaction_api'),
+    path('rfid/api/enroll/', rfid_enroll_api, name='rfid_enroll_api'),
+    path('rfid/api/recent/', rfid_recent_scans, name='rfid_recent_scans'),
+    path('rfid/', rfid_console, name='rfid_console'),
 
     path('return/', return_list, name='return_list'),
     path('return/<int:pk>/', return_item, name='return_item'),

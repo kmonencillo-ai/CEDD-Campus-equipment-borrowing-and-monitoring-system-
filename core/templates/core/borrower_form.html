@@ -30,6 +30,15 @@
                 {{ form.school_id.errors }}
             </div>
 
+            {% if can_manage_rfid_uid and form.rfid_uid %}
+                <div class="form-group">
+                    <label for="id_rfid_uid">RFID UID</label>
+                    {{ form.rfid_uid }}
+                    {{ form.rfid_uid.errors }}
+                    {% if form.rfid_uid.help_text %}<div class="form-help">{{ form.rfid_uid.help_text }}</div>{% endif %}
+                </div>
+            {% endif %}
+
             <div class="form-group">
                 <label for="id_email">Email</label>
                 {{ form.email }}

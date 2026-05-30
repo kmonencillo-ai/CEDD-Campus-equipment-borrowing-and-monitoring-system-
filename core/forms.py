@@ -7,7 +7,7 @@ from django.contrib.auth.forms import UserCreationForm
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import Borrower, Item, MaintenanceRecord, SystemSettings, Transaction, UserProfile
+from .models import Borrower, Item, MaintenanceRecord, SystemSettings, Transaction, UserProfile, normalize_rfid_uid
 
 
 class CustomUserRegistrationForm(UserCreationForm):
@@ -97,7 +97,19 @@ class BorrowerSelfServiceLookupForm(forms.Form):
 class BorrowerForm(forms.ModelForm):
     class Meta:
         model = Borrower
-        fields = ['full_name', 'school_id', 'email', 'program', 'section', 'active_status']
+        fields = ['full_name', 'school_id', 'rfid_uid', 'email', 'program', 'section', 'active_status']
+
+    def __init__(self, *args, include_rfid_uid=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not include_rfid_uid:
+            self.fields.pop('rfid_uid', None)
+            return
+        self.fields['rfid_uid'].required = False
+        self.fields['rfid_uid'].widget.attrs.update({
+            'autocomplete': 'off',
+            'placeholder': 'Example: 174C7925',
+        })
+        self.fields['rfid_uid'].help_text = 'RFID card UID used by the hardware scanner. Spaces are allowed.'
 
     def clean_school_id(self):
         school_id = self.cleaned_data['school_id']
@@ -131,6 +143,22 @@ class BorrowerForm(forms.ModelForm):
 
         return email
 
+    def clean_rfid_uid(self):
+        uid = normalize_rfid_uid(self.cleaned_data.get('rfid_uid'))
+        if not uid:
+            return None
+
+        borrower_qs = Borrower.objects.filter(rfid_uid__iexact=uid)
+        if self.instance.pk:
+            borrower_qs = borrower_qs.exclude(pk=self.instance.pk)
+        if borrower_qs.exists():
+            raise forms.ValidationError("RFID UID is already assigned to another student.")
+
+        if Item.objects.filter(rfid_uid__iexact=uid).exists():
+            raise forms.ValidationError("RFID UID is already assigned to an item.")
+
+        return uid
+
     def clean(self):
         cleaned_data = super().clean()
         if self.instance.pk and self.instance.is_archived:
@@ -147,10 +175,19 @@ class ItemForm(forms.ModelForm):
 
     class Meta:
         model = Item
-        fields = ['item_code', 'item_name', 'category', 'description', 'status']
+        fields = ['item_code', 'rfid_uid', 'item_name', 'category', 'description', 'status']
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, include_rfid_uid=True, **kwargs):
         super().__init__(*args, **kwargs)
+        if not include_rfid_uid:
+            self.fields.pop('rfid_uid', None)
+        else:
+            self.fields['rfid_uid'].required = False
+            self.fields['rfid_uid'].widget.attrs.update({
+                'autocomplete': 'off',
+                'placeholder': 'Example: 045C8202C12A81',
+            })
+            self.fields['rfid_uid'].help_text = 'RFID item tag UID used by the hardware scanner. Spaces are allowed.'
         settings_obj = SystemSettings.load()
         self.category_options = [
             category.strip()
@@ -182,6 +219,22 @@ class ItemForm(forms.ModelForm):
         if not item_name:
             raise forms.ValidationError("Item name is required.")
         return item_name
+
+    def clean_rfid_uid(self):
+        uid = normalize_rfid_uid(self.cleaned_data.get('rfid_uid'))
+        if not uid:
+            return None
+
+        item_qs = Item.objects.filter(rfid_uid__iexact=uid)
+        if self.instance.pk:
+            item_qs = item_qs.exclude(pk=self.instance.pk)
+        if item_qs.exists():
+            raise forms.ValidationError("RFID UID is already assigned to another item.")
+
+        if Borrower.objects.filter(rfid_uid__iexact=uid).exists():
+            raise forms.ValidationError("RFID UID is already assigned to a student.")
+
+        return uid
 
     def clean_category(self):
         category = self.cleaned_data['category'].strip()
@@ -227,6 +280,7 @@ class TransactionForm(forms.ModelForm):
         )
         item_queryset = Item.objects.filter(
             status='Available',
+            available_quantity__gt=0,
             is_archived=False,
         )
 
@@ -239,7 +293,7 @@ class TransactionForm(forms.ModelForm):
                 )
             if item_id:
                 item_queryset = Item.objects.filter(is_archived=False).filter(
-                    Q(status='Available') | Q(pk=item_id)
+                    Q(status='Available', available_quantity__gt=0) | Q(pk=item_id)
                 )
 
         self.fields['borrower'].queryset = borrower_queryset.order_by('full_name')
@@ -257,14 +311,16 @@ class TransactionForm(forms.ModelForm):
         })
 
         if not self.is_bound:
-            initial_due_time = timezone.localtime() + timedelta(days=1)
+            settings_obj = SystemSettings.load()
+            default_days = max(int(settings_obj.default_borrow_duration_days or 1), 1)
+            initial_due_time = timezone.localtime() + timedelta(days=default_days)
             self.initial['due_time'] = initial_due_time.strftime('%Y-%m-%dT%H:%M')
 
     def clean_item(self):
         item = self.cleaned_data['item']
         if item.is_archived:
             raise forms.ValidationError("Archived items cannot be borrowed.")
-        if item.status != 'Available':
+        if item.status != 'Available' or item.available_quantity < 1:
             raise forms.ValidationError("This item is not available for borrowing.")
         return item
 
@@ -343,6 +399,11 @@ class SelfProfileForm(forms.ModelForm):
     first_name = forms.CharField(max_length=150, required=True)
     last_name = forms.CharField(max_length=150, required=True)
     email = forms.EmailField(required=True)
+    profile_photo = forms.ImageField(
+        required=False,
+        label='Profile Photo',
+        widget=forms.ClearableFileInput(attrs={'accept': 'image/*'}),
+    )
     notify_by_email = forms.BooleanField(required=False, label='Email Notifications')
     notify_by_telegram = forms.BooleanField(required=False, label='Telegram Notifications')
 
@@ -354,6 +415,7 @@ class SelfProfileForm(forms.ModelForm):
         super().__init__(*args, **kwargs)
         if self.instance.pk:
             profile, _ = UserProfile.objects.get_or_create(user=self.instance)
+            self.fields['profile_photo'].initial = profile.profile_photo
             self.fields['notify_by_email'].initial = profile.notify_by_email
             self.fields['notify_by_telegram'].initial = profile.notify_by_telegram
 
@@ -374,9 +436,16 @@ class SelfProfileForm(forms.ModelForm):
         if commit:
             user.save()
             profile, _ = UserProfile.objects.get_or_create(user=user)
+            uploaded_photo = self.cleaned_data.get('profile_photo')
+            if uploaded_photo is False:
+                if profile.profile_photo:
+                    profile.profile_photo.delete(save=False)
+                profile.profile_photo = None
+            elif uploaded_photo:
+                profile.profile_photo = uploaded_photo
             profile.notify_by_email = self.cleaned_data['notify_by_email']
             profile.notify_by_telegram = self.cleaned_data['notify_by_telegram']
-            profile.save()
+            profile.save(update_fields=['profile_photo', 'notify_by_email', 'notify_by_telegram', 'updated_at'])
 
         return user
 
@@ -387,9 +456,12 @@ class SystemSettingsForm(forms.ModelForm):
         fields = [
             'school_name',
             'school_logo_url',
+            'default_borrow_duration_days',
             'borrow_limit',
             'overdue_grace_period_days',
             'reminder_days_before_due',
+            'rfid_reader_port',
+            'rfid_reader_baud',
             'item_categories',
         ]
         widgets = {
@@ -424,8 +496,8 @@ class ReturnTransactionForm(forms.ModelForm):
         returned_condition = cleaned_data.get('returned_condition')
         notes = (cleaned_data.get('notes') or '').strip()
 
-        if returned_condition == 'Damaged' and not notes:
-            self.add_error('notes', "Return notes are required when the item is damaged.")
+        if returned_condition in {'Damaged', 'Lost'} and not notes:
+            self.add_error('notes', "Return notes are required when the item is damaged or lost.")
 
         return cleaned_data
 

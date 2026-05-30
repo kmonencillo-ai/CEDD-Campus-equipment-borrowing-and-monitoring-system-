@@ -43,6 +43,12 @@
     <div class="page-subtext">Current borrower record details used for transaction processing.</div>
     <div class="list-stack" style="margin-top: 18px;">
         <div class="list-row">
+            {% if can_manage_rfid_uid %}
+            <div>
+                <strong>RFID UID</strong>
+                <div class="muted">{{ borrower.rfid_uid|default:"Not assigned" }}</div>
+            </div>
+            {% endif %}
             <div>
                 <strong>Program</strong>
                 <div class="muted">{{ borrower.program|default:"Not provided" }}</div>

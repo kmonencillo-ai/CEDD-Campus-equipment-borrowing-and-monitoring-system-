@@ -1,5 +1,15 @@
 from django.contrib import admin
-from .models import ActivityLog, Borrower, Item, MaintenanceRecord, NotificationLog, SystemSettings, Transaction, UserProfile
+from .models import (
+    ActivityLog,
+    Borrower,
+    Item,
+    MaintenanceRecord,
+    NotificationLog,
+    RFIDScanLog,
+    SystemSettings,
+    Transaction,
+    UserProfile,
+)
 
 
 class ReadOnlyLogAdmin(admin.ModelAdmin):
@@ -19,6 +29,7 @@ admin.site.register(Item)
 admin.site.register(Transaction)
 admin.site.register(ActivityLog, ReadOnlyLogAdmin)
 admin.site.register(NotificationLog)
+admin.site.register(RFIDScanLog)
 admin.site.register(SystemSettings)
 admin.site.register(UserProfile)
 admin.site.register(MaintenanceRecord)

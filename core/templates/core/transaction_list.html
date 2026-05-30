@@ -36,7 +36,7 @@
     <div class="table-meta">
         <div class="muted">{{ transaction_total }} transaction{{ transaction_total|pluralize }} found</div>
     </div>
-    <table>
+    <table class="transaction-table">
         <thead>
             <tr class="{% if t.status == 'Overdue' %}overdue-row{% endif %}">
                 <th scope="col">Borrower</th>

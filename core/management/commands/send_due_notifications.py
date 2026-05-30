@@ -2,7 +2,6 @@ from datetime import datetime, time, timedelta
 
 from django.contrib.auth.models import User
 from django.core.management import BaseCommand
-from django.db import transaction as db_transaction
 from django.utils import timezone
 
 from core.email_utils import (
@@ -11,6 +10,7 @@ from core.email_utils import (
     send_overdue_staff_alert_email,
 )
 from core.models import NotificationLog, SystemSettings, Transaction
+from core.services import mark_overdue_transactions
 
 
 DUE_SOON_EVENT = 'Due Date Reminder Email'
@@ -36,7 +36,7 @@ class Command(BaseCommand):
 
         overdue_updated = 0
         if not dry_run:
-            overdue_updated = self.mark_overdue_transactions(settings_obj)
+            overdue_updated = mark_overdue_transactions()
 
         sent_count = 0
         skipped_count = 0
@@ -74,30 +74,6 @@ class Command(BaseCommand):
                 f'Duplicates skipped: {skipped_count}.'
             )
         )
-
-    def mark_overdue_transactions(self, settings_obj):
-        now = timezone.now()
-        overdue_cutoff = now - timedelta(days=int(settings_obj.overdue_grace_period_days or 0))
-        updated_count = 0
-
-        with db_transaction.atomic():
-            overdue_transactions = Transaction.objects.select_for_update().select_related('item').filter(
-                status='Borrowed',
-                due_time__isnull=False,
-                due_time__lt=overdue_cutoff,
-                borrower__is_archived=False,
-                item__is_archived=False,
-            )
-
-            for transaction_record in overdue_transactions:
-                transaction_record.status = 'Overdue'
-                transaction_record.save(update_fields=['status', 'updated_at'])
-                if transaction_record.item.status != 'Borrowed':
-                    transaction_record.item.status = 'Borrowed'
-                    transaction_record.item.save(update_fields=['status', 'updated_at'])
-                updated_count += 1
-
-        return updated_count
 
     def process_due_reminders(self, event_type, target_date, label, dry_run=False):
         start_dt, end_dt = self.day_bounds(target_date)

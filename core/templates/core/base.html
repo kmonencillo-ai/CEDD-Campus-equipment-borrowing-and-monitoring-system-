@@ -261,9 +261,7 @@
             inset: auto -18px -38px auto;
             width: 96px;
             height: 96px;
-            background:
-                linear-gradient(180deg, rgba(255,255,255,0.05), rgba(255,255,255,0)),
-                url("{% static 'core/images/sidebar-profile.jpg' %}") center/cover no-repeat;
+            background: linear-gradient(180deg, rgba(255,255,255,0.08), rgba(255,255,255,0));
             opacity: 0.06;
             filter: saturate(0.9);
             border-radius: 26px;
@@ -294,6 +292,14 @@
             height: 100%;
             object-fit: cover;
             display: block;
+        }
+
+        .avatar-fallback {
+            width: 100%;
+            height: 100%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
         }
 
         .account-name {
@@ -575,6 +581,14 @@
             height: 30px;
             flex-basis: 30px;
             font-size: 11px;
+            overflow: hidden;
+        }
+
+        .avatar-initials img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
         }
 
         /* ── CONTENT ── */
@@ -690,6 +704,54 @@
 
         .summary-card .value {
             font-size: 30px;
+        }
+
+        .summary-card {
+            min-width: 0;
+            overflow: hidden;
+        }
+
+        .summary-card .value,
+        .summary-card .muted {
+            max-width: 100%;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }
+
+        .rfid-summary-grid {
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+        }
+
+        .rfid-summary-grid .summary-card {
+            min-height: 196px;
+        }
+
+        .rfid-summary-grid .summary-card .value {
+            font-size: clamp(20px, 1.65vw, 30px);
+            line-height: 1.2;
+            letter-spacing: 0;
+        }
+
+        .rfid-result-card {
+            transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+        }
+
+        .rfid-result-card.access-granted {
+            border-color: rgba(22, 163, 74, 0.42);
+            background: #f0fdf4;
+        }
+
+        .rfid-result-card.access-granted .value {
+            color: #15803d;
+        }
+
+        .rfid-result-card.access-denied {
+            border-color: rgba(220, 38, 38, 0.42);
+            background: #fff1f2;
+        }
+
+        .rfid-result-card.access-denied .value {
+            color: #b91c1c;
         }
 
         .card-icon {
@@ -940,11 +1002,26 @@
             min-width: 720px;
         }
 
+        .rfid-scan-table,
+        .return-table {
+            min-width: 980px;
+        }
+
+        .transaction-table {
+            min-width: 1320px;
+        }
+
         table th, table td {
             padding: 15px 12px;
             text-align: left;
             border-bottom: 1px solid rgba(121, 144, 182, 0.10);
             vertical-align: middle;
+            overflow-wrap: anywhere;
+        }
+
+        table th:last-child,
+        table td:last-child {
+            padding-right: 22px;
         }
 
         table th {
@@ -974,6 +1051,22 @@
             background: #ffe4e6;
         }
 
+        tbody tr.rfid-row-granted {
+            background: rgba(240, 253, 244, 0.72);
+        }
+
+        tbody tr.rfid-row-granted:hover {
+            background: rgba(220, 252, 231, 0.88);
+        }
+
+        tbody tr.rfid-row-denied {
+            background: rgba(255, 241, 242, 0.82);
+        }
+
+        tbody tr.rfid-row-denied:hover {
+            background: rgba(254, 226, 226, 0.95);
+        }
+
         table td {
             font-size: 14px;
             color: #1e293b;
@@ -987,6 +1080,12 @@
             font-size: 12px;
             font-weight: 800;
             white-space: nowrap;
+        }
+
+        table .btn,
+        table .status-badge {
+            overflow-wrap: normal;
+            word-break: normal;
         }
 
         .status-available,
@@ -1249,9 +1348,41 @@
 
         .filter-form {
             display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
             gap: 16px;
+            align-items: end;
             margin-bottom: 22px;
+        }
+
+        .filter-form .form-group {
+            min-width: 0;
+            margin-bottom: 0;
+        }
+
+        .filter-form .form-group:has(input[name="search"]) {
+            grid-column: span 2;
+            min-width: min(100%, 320px);
+        }
+
+        .filter-form .form-group:last-child {
+            display: flex;
+            align-items: flex-end;
+            gap: 8px;
+            min-width: max-content;
+        }
+
+        .filter-form .form-group:last-child .form-spacer {
+            display: none;
+        }
+
+        .filter-form .btn {
+            flex: 0 0 auto;
+            white-space: nowrap;
+        }
+
+        .filter-form .btn + .btn,
+        .filter-form .btn + .btn-secondary {
+            margin-left: 0 !important;
         }
 
         .errorlist {
@@ -1681,6 +1812,25 @@
                 align-items: flex-start;
             }
 
+            .filter-form {
+                grid-template-columns: 1fr;
+            }
+
+            .filter-form .form-group:has(input[name="search"]) {
+                grid-column: 1;
+                min-width: 0;
+            }
+
+            .filter-form .form-group:last-child {
+                width: 100%;
+                min-width: 0;
+                flex-wrap: wrap;
+            }
+
+            .filter-form .form-group:last-child .btn {
+                flex: 1 1 140px;
+            }
+
             .form-action-bar .btn {
                 width: 100%;
             }
@@ -1810,7 +1960,13 @@
 
         <div class="account-card">
             <div class="avatar">
-                <img src="{% static 'core/images/sidebar-profile.jpg' %}" alt="User profile image">
+                {% if request.user.is_authenticated and request.user.profile.profile_photo %}
+                    <img src="{{ request.user.profile.profile_photo.url }}" alt="{{ request.user.username }} profile photo">
+                {% elif request.user.is_authenticated %}
+                    <span class="avatar-fallback">{{ request.user.username|slice:":2"|upper }}</span>
+                {% else %}
+                    <span class="avatar-fallback">UA</span>
+                {% endif %}
             </div>
 
             <div class="account-name">
@@ -1876,15 +2032,23 @@
                     </a>
                 </li>
 
-                <li>
-                    <a href="/borrow/" class="{% if request.resolver_match.url_name == 'borrow_item' %}active{% endif %}">
-                        <svg class="icon"><use href="#icon-repeat"></use></svg>Borrow
-                    </a>
-                </li>
+                {% if not rfid_hardware_only_transactions %}
+                    <li>
+                        <a href="/borrow/" class="{% if request.resolver_match.url_name == 'borrow_item' %}active{% endif %}">
+                            <svg class="icon"><use href="#icon-repeat"></use></svg>Borrow
+                        </a>
+                    </li>
+
+                    <li>
+                        <a href="/return/" class="{% if request.resolver_match.url_name == 'return_list' or request.resolver_match.url_name == 'return_item' %}active{% endif %}">
+                            <svg class="icon"><use href="#icon-return"></use></svg>Return
+                        </a>
+                    </li>
+                {% endif %}
 
                 <li>
-                    <a href="/return/" class="{% if request.resolver_match.url_name == 'return_list' or request.resolver_match.url_name == 'return_item' %}active{% endif %}">
-                        <svg class="icon"><use href="#icon-return"></use></svg>Return
+                    <a href="/rfid/" class="{% if request.resolver_match.url_name == 'rfid_console' %}active{% endif %}">
+                        <svg class="icon"><use href="#icon-repeat"></use></svg>RFID
                     </a>
                 </li>
 
@@ -1975,7 +2139,13 @@
 
                 {% if request.user.is_authenticated %}
                     <a href="{% url 'profile' %}" class="user-chip">
-                        <span class="avatar-initials" aria-hidden="true">{{ request.user.username|slice:":2"|upper }}</span>
+                        <span class="avatar-initials" aria-hidden="true">
+                            {% if request.user.profile.profile_photo %}
+                                <img src="{{ request.user.profile.profile_photo.url }}" alt="">
+                            {% else %}
+                                {{ request.user.username|slice:":2"|upper }}
+                            {% endif %}
+                        </span>
                         <span>{{ request.user.profile.role }}</span>
                     </a>
                 {% else %}
@@ -2013,7 +2183,11 @@
     {% if request.user.is_authenticated and can_manage_records %}
         <nav class="mobile-tabbar" aria-label="Primary mobile navigation">
             <a href="{% url 'dashboard' %}" class="{% if request.resolver_match.url_name == 'dashboard' %}active{% endif %}"><svg class="icon"><use href="#icon-dashboard"></use></svg>Dashboard</a>
-            <a href="{% url 'transaction_list' %}" class="{% if request.resolver_match.url_name == 'transaction_list' or request.resolver_match.url_name == 'borrow_item' or request.resolver_match.url_name == 'return_list' %}active{% endif %}"><svg class="icon"><use href="#icon-list"></use></svg>Transactions</a>
+            {% if rfid_hardware_only_transactions %}
+                <a href="{% url 'rfid_console' %}" class="{% if request.resolver_match.url_name == 'rfid_console' or request.resolver_match.url_name == 'borrow_item' or request.resolver_match.url_name == 'return_list' %}active{% endif %}"><svg class="icon"><use href="#icon-repeat"></use></svg>RFID</a>
+            {% else %}
+                <a href="{% url 'transaction_list' %}" class="{% if request.resolver_match.url_name == 'transaction_list' or request.resolver_match.url_name == 'borrow_item' or request.resolver_match.url_name == 'return_list' %}active{% endif %}"><svg class="icon"><use href="#icon-list"></use></svg>Transactions</a>
+            {% endif %}
             <a href="{% url 'item_list' %}" class="{% if request.resolver_match.url_name == 'item_list' or request.resolver_match.url_name == 'item_create' or request.resolver_match.url_name == 'item_edit' %}active{% endif %}"><svg class="icon"><use href="#icon-box"></use></svg>Equipment</a>
             <a href="{% url 'borrower_list' %}" class="{% if request.resolver_match.url_name == 'borrower_list' or request.resolver_match.url_name == 'borrower_create' or request.resolver_match.url_name == 'borrower_edit' %}active{% endif %}"><svg class="icon"><use href="#icon-users"></use></svg>Borrowers</a>
         </nav>

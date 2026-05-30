@@ -6,16 +6,28 @@ from unittest.mock import patch
 from django.core import mail
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.contrib.auth.models import User
 from django.conf import settings
-from django.db import IntegrityError, transaction as db_transaction
 from django.db.models import ProtectedError
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from .models import ActivityLog, Borrower, Item, MaintenanceRecord, NotificationLog, SystemSettings, Transaction
+from core.management.commands.rfid_serial_listener import Command as RFIDSerialListenerCommand
+
+from .models import (
+    ActivityLog,
+    Borrower,
+    Item,
+    MaintenanceRecord,
+    NotificationLog,
+    RFIDScanLog,
+    SystemSettings,
+    Transaction,
+    normalize_rfid_uid,
+)
 from myproject.settings import build_allowed_hosts, supabase_config_from_url
 
 
@@ -131,6 +143,194 @@ class SystemFeatureTests(TestCase):
         })
 
         self.assertRedirects(response, reverse('dashboard'))
+
+    def test_normalize_rfid_uid_accepts_reader_output_and_rejects_status_text(self):
+        self.assertEqual(normalize_rfid_uid('UID: 57 78 23 15'), '57782315')
+        self.assertEqual(normalize_rfid_uid('57 78 23 15'), '57782315')
+        self.assertIsNone(normalize_rfid_uid('RFID reader ready.'))
+
+    def test_rfid_listener_can_recover_recent_waiting_borrower(self):
+        waiting_scan = RFIDScanLog.objects.create(
+            uid='57782315',
+            source='serial-reader',
+            target_type='Borrower',
+            event_type='Waiting',
+            borrower=self.borrower,
+            message='Borrower ready. Scan an item tag to borrow.',
+        )
+        RFIDScanLog.objects.filter(pk=waiting_scan.pk).update(created_at=timezone.now() - timedelta(seconds=30))
+
+        borrower, pending_until = RFIDSerialListenerCommand().find_recent_waiting_borrower(120)
+
+        self.assertEqual(borrower, self.borrower)
+        self.assertIsNotNone(pending_until)
+
+    def test_rfid_listener_returns_borrowed_item_even_with_pending_borrower(self):
+        self.borrower.rfid_uid = '57782315'
+        self.borrower.save(update_fields=['rfid_uid', 'updated_at'])
+        self.item.rfid_uid = '04628202C12A81'
+        self.item.status = 'Borrowed'
+        self.item.available_quantity = 0
+        self.item.save(update_fields=['rfid_uid', 'status', 'available_quantity', 'updated_at'])
+        transaction = Transaction.objects.create(
+            borrower=self.borrower,
+            item=self.item,
+            due_time=timezone.now() + timedelta(days=1),
+            status='Borrowed',
+            borrowed_condition='Good',
+        )
+        RFIDScanLog.objects.create(
+            uid='57782315',
+            source='serial-reader',
+            target_type='Borrower',
+            event_type='Waiting',
+            borrower=self.borrower,
+            message='Borrower ready. Scan an item tag to borrow.',
+        )
+        item_scan = RFIDScanLog.objects.create(
+            uid='04628202C12A81',
+            source='serial-reader',
+            target_type='Item',
+            item=self.item,
+        )
+
+        pending_borrower, pending_until, feedback = RFIDSerialListenerCommand().process_transaction_scan(
+            item_scan,
+            None,
+            None,
+            120,
+            'Good',
+            'serial-reader',
+        )
+
+        transaction.refresh_from_db()
+        self.item.refresh_from_db()
+        item_scan.refresh_from_db()
+        self.assertIsNone(pending_borrower)
+        self.assertIsNone(pending_until)
+        self.assertEqual(feedback, 'G')
+        self.assertEqual(transaction.status, 'Returned')
+        self.assertEqual(item_scan.event_type, 'Returned')
+        self.assertEqual(self.item.status, 'Available')
+
+    def test_rfid_listener_grants_available_item_without_ready_borrower(self):
+        self.item.rfid_uid = '04628202C12A81'
+        self.item.status = 'Available'
+        self.item.available_quantity = 1
+        self.item.save(update_fields=['rfid_uid', 'status', 'available_quantity', 'updated_at'])
+        item_scan = RFIDScanLog.objects.create(
+            uid='04628202C12A81',
+            source='serial-reader',
+            target_type='Item',
+            item=self.item,
+        )
+
+        pending_borrower, pending_until, feedback = RFIDSerialListenerCommand().process_transaction_scan(
+            item_scan,
+            None,
+            None,
+            300,
+            'Good',
+            'serial-reader',
+        )
+
+        item_scan.refresh_from_db()
+        self.assertIsNone(pending_borrower)
+        self.assertIsNone(pending_until)
+        self.assertEqual(feedback, 'G')
+        self.assertEqual(item_scan.event_type, 'Scan')
+        self.assertIn('is available', item_scan.message)
+
+    def test_rfid_scan_mode_feedback_uses_item_availability(self):
+        command = RFIDSerialListenerCommand()
+        self.item.rfid_uid = '04628202C12A81'
+        self.item.status = 'Available'
+        self.item.available_quantity = 1
+        self.item.save(update_fields=['rfid_uid', 'status', 'available_quantity', 'updated_at'])
+        item_scan = RFIDScanLog.objects.create(
+            uid='04628202C12A81',
+            source='serial-reader',
+            target_type='Item',
+            item=self.item,
+        )
+
+        self.assertEqual(command.get_scan_mode_feedback(item_scan), 'G')
+
+        self.item.status = 'Maintenance'
+        self.item.available_quantity = 0
+        self.item.save(update_fields=['status', 'available_quantity', 'updated_at'])
+        item_scan.refresh_from_db()
+
+        self.assertEqual(command.get_scan_mode_feedback(item_scan), 'R')
+
+    def test_rfid_listener_denies_inactive_borrower_card(self):
+        self.borrower.rfid_uid = '57782315'
+        self.borrower.active_status = False
+        self.borrower.save(update_fields=['rfid_uid', 'active_status', 'updated_at'])
+        borrower_scan = RFIDScanLog.objects.create(
+            uid='57782315',
+            source='serial-reader',
+            target_type='Borrower',
+            borrower=self.borrower,
+        )
+
+        pending_borrower, pending_until, feedback = RFIDSerialListenerCommand().process_transaction_scan(
+            borrower_scan,
+            None,
+            None,
+            300,
+            'Good',
+            'serial-reader',
+        )
+
+        borrower_scan.refresh_from_db()
+        self.assertIsNone(pending_borrower)
+        self.assertIsNone(pending_until)
+        self.assertEqual(feedback, 'R')
+        self.assertEqual(borrower_scan.event_type, 'Blocked')
+        self.assertIn('Access denied', borrower_scan.message)
+
+    def test_rfid_listener_grants_available_item_with_ready_borrower(self):
+        self.borrower.rfid_uid = '57782315'
+        self.borrower.save(update_fields=['rfid_uid', 'updated_at'])
+        self.item.rfid_uid = '04628202C12A81'
+        self.item.status = 'Available'
+        self.item.available_quantity = 1
+        self.item.save(update_fields=['rfid_uid', 'status', 'available_quantity', 'updated_at'])
+        waiting_scan = RFIDScanLog.objects.create(
+            uid='57782315',
+            source='serial-reader',
+            target_type='Borrower',
+            event_type='Waiting',
+            borrower=self.borrower,
+            message='Access granted: Jane Borrower. Scan an item tag to borrow.',
+        )
+        item_scan = RFIDScanLog.objects.create(
+            uid='04628202C12A81',
+            source='serial-reader',
+            target_type='Item',
+            item=self.item,
+        )
+
+        pending_borrower, pending_until, feedback = RFIDSerialListenerCommand().process_transaction_scan(
+            item_scan,
+            None,
+            None,
+            300,
+            'Good',
+            'serial-reader',
+        )
+
+        self.item.refresh_from_db()
+        item_scan.refresh_from_db()
+        waiting_scan.refresh_from_db()
+        transaction = Transaction.objects.get(item=self.item, borrower=self.borrower)
+        self.assertIsNone(pending_borrower)
+        self.assertIsNone(pending_until)
+        self.assertEqual(feedback, 'G')
+        self.assertEqual(item_scan.event_type, 'Borrowed')
+        self.assertEqual(self.item.status, 'Borrowed')
+        self.assertEqual(waiting_scan.transaction, transaction)
 
     def test_public_item_availability_is_accessible_without_login_and_hides_private_fields(self):
         archived_item = Item.objects.create(
@@ -313,6 +513,39 @@ class SystemFeatureTests(TestCase):
         self.assertFalse(self.staff_user.profile.notify_by_email)
         self.assertTrue(self.staff_user.profile.notify_by_telegram)
 
+    def test_profile_photo_is_user_specific(self):
+        media_root = settings.BASE_DIR / 'test-media'
+        if media_root.exists():
+            shutil.rmtree(media_root)
+
+        image = SimpleUploadedFile(
+            'staff.gif',
+            b'GIF87a\x01\x00\x01\x00\x80\x01\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;',
+            content_type='image/gif',
+        )
+
+        try:
+            with override_settings(MEDIA_ROOT=media_root):
+                self.client.login(username='staff1', password='StrongPass123!')
+                response = self.client.post(reverse('profile'), {
+                    'username': 'staff1',
+                    'first_name': 'Staff',
+                    'last_name': 'User',
+                    'email': 'staff@example.com',
+                    'notify_by_email': 'on',
+                    'notify_by_telegram': 'on',
+                    'profile_photo': image,
+                })
+
+                self.assertRedirects(response, reverse('profile'))
+                self.staff_user.profile.refresh_from_db()
+                self.admin_user.profile.refresh_from_db()
+                self.assertTrue(self.staff_user.profile.profile_photo.name.startswith('profile_photos/'))
+                self.assertFalse(self.admin_user.profile.profile_photo)
+        finally:
+            if media_root.exists():
+                shutil.rmtree(media_root)
+
     def test_admin_can_update_user_notification_preferences(self):
         self.client.login(username='admin1', password='StrongPass123!')
 
@@ -487,6 +720,89 @@ class SystemFeatureTests(TestCase):
         log = ActivityLog.objects.latest('timestamp')
         self.assertEqual(log.user, self.staff_user)
 
+    def test_admin_can_view_and_save_borrower_rfid_uid(self):
+        self.client.login(username='admin1', password='StrongPass123!')
+
+        get_response = self.client.get(reverse('borrower_create'))
+        self.assertContains(get_response, 'RFID UID')
+
+        response = self.client.post(reverse('borrower_create'), {
+            'full_name': 'RFID Student',
+            'school_id': '2026-0099',
+            'rfid_uid': 'UID: AA BB CC DD',
+            'program': 'BSCpE',
+            'section': '2A',
+            'active_status': 'on',
+        })
+
+        self.assertRedirects(response, reverse('borrower_list'))
+        borrower = Borrower.objects.get(school_id='2026-0099')
+        self.assertEqual(borrower.rfid_uid, 'AABBCCDD')
+
+    def test_staff_cannot_view_or_change_borrower_rfid_uid(self):
+        self.borrower.rfid_uid = '174C7925'
+        self.borrower.save(update_fields=['rfid_uid', 'updated_at'])
+        self.client.login(username='staff1', password='StrongPass123!')
+
+        get_response = self.client.get(reverse('borrower_edit', args=[self.borrower.pk]))
+        self.assertNotContains(get_response, 'RFID UID')
+
+        response = self.client.post(reverse('borrower_edit', args=[self.borrower.pk]), {
+            'full_name': self.borrower.full_name,
+            'school_id': self.borrower.school_id,
+            'rfid_uid': '8B0BEB4E',
+            'email': self.borrower.email or '',
+            'program': self.borrower.program or '',
+            'section': self.borrower.section or '',
+            'active_status': 'on',
+        })
+
+        self.assertRedirects(response, reverse('borrower_list'))
+        self.borrower.refresh_from_db()
+        self.assertEqual(self.borrower.rfid_uid, '174C7925')
+
+    def test_admin_can_view_and_save_item_rfid_uid(self):
+        self.client.login(username='admin1', password='StrongPass123!')
+
+        get_response = self.client.get(reverse('item_create'))
+        self.assertContains(get_response, 'RFID UID')
+
+        response = self.client.post(reverse('item_create'), {
+            'item_code': 'EQ-RFID',
+            'item_name': 'RFID Tool',
+            'rfid_uid': 'UID: 04 5C 82 02 C1 2A 81',
+            'category': 'Tools',
+            'description': '',
+            'status': 'Available',
+            'maintenance_notes': '',
+        })
+
+        self.assertRedirects(response, reverse('item_list'))
+        item = Item.objects.get(item_code='EQ-RFID')
+        self.assertEqual(item.rfid_uid, '045C8202C12A81')
+
+    def test_staff_cannot_view_or_change_item_rfid_uid(self):
+        self.item.rfid_uid = '045C8202C12A81'
+        self.item.save(update_fields=['rfid_uid', 'updated_at'])
+        self.client.login(username='staff1', password='StrongPass123!')
+
+        get_response = self.client.get(reverse('item_edit', args=[self.item.pk]))
+        self.assertNotContains(get_response, 'RFID UID')
+
+        response = self.client.post(reverse('item_edit', args=[self.item.pk]), {
+            'item_code': self.item.item_code,
+            'item_name': self.item.item_name,
+            'rfid_uid': '04598202C12A81',
+            'category': self.item.category,
+            'description': self.item.description or '',
+            'status': self.item.status,
+            'maintenance_notes': '',
+        })
+
+        self.assertRedirects(response, reverse('item_list'))
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.rfid_uid, '045C8202C12A81')
+
     def test_activity_log_action_filter_and_csv_export(self):
         ActivityLog.objects.create(
             user=self.admin_user,
@@ -514,6 +830,7 @@ class SystemFeatureTests(TestCase):
         self.assertIn('activity-log-export.csv', export['Content-Disposition'])
         self.assertIn('Admin exported a report.', export.content.decode())
 
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
     def test_inactive_borrower_cannot_borrow_item(self):
         self.borrower.active_status = False
         self.borrower.save()
@@ -530,6 +847,7 @@ class SystemFeatureTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'Inactive borrowers cannot borrow items.')
 
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
     def test_damaged_return_creates_maintenance_record(self):
         transaction = Transaction.objects.create(
             borrower=self.borrower,
@@ -554,6 +872,7 @@ class SystemFeatureTests(TestCase):
         self.assertEqual(self.item.status, 'Maintenance')
         self.assertTrue(MaintenanceRecord.objects.filter(item=self.item, notes__icontains='cracked').exists())
 
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
     def test_damaged_return_requires_notes(self):
         transaction = Transaction.objects.create(
             borrower=self.borrower,
@@ -572,9 +891,10 @@ class SystemFeatureTests(TestCase):
         })
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, 'Return notes are required when the item is damaged.')
+        self.assertContains(response, 'Return notes are required when the item is damaged or lost.')
 
-    def test_return_list_search_and_overdue_filter(self):
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
+    def test_return_list_search_and_overdue_filter_when_manual_fallback_enabled(self):
         overdue_item = Item.objects.create(
             item_code='EQ-OD',
             item_name='Overdue Projector',
@@ -599,6 +919,166 @@ class SystemFeatureTests(TestCase):
         self.assertContains(response, 'Overdue Projector')
         self.assertContains(response, '+1 day overdue')
         self.assertNotContains(response, 'Laptop')
+
+    def test_return_list_redirects_to_rfid_console_in_hardware_mode(self):
+        self.client.login(username='staff1', password='StrongPass123!')
+        response = self.client.get(reverse('return_list'))
+
+        self.assertRedirects(response, reverse('rfid_console'))
+
+    @override_settings(RFID_API_TOKEN='test-token')
+    def test_rfid_scan_api_returns_borrower_details(self):
+        self.borrower.rfid_uid = '57782315'
+        self.borrower.save(update_fields=['rfid_uid', 'updated_at'])
+
+        response = self.client.post(
+            reverse('rfid_scan_api'),
+            {'uid': 'UID: 57 78 23 15'},
+            HTTP_X_RFID_TOKEN='test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['record']['type'], 'Borrower')
+        self.assertEqual(payload['record']['label'], 'Jane Borrower')
+        self.assertEqual(payload['record']['detail'], '2026-0001')
+
+    @override_settings(RFID_API_TOKEN='test-token')
+    def test_rfid_scan_api_returns_clear_unknown_message(self):
+        response = self.client.post(
+            reverse('rfid_scan_api'),
+            {'uid': 'UID: AA BB CC DD'},
+            HTTP_X_RFID_TOKEN='test-token',
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['record']['type'], 'Unknown')
+        self.assertTrue(payload['record']['enrollment_required'])
+
+    def test_rfid_console_displays_latest_scan_on_website(self):
+        RFIDScanLog.objects.create(
+            uid='57782315',
+            source='test-reader',
+            target_type='Borrower',
+            event_type='Waiting',
+            message='Borrower ready: Jane Borrower. Scan an item tag to borrow.',
+            borrower=self.borrower,
+        )
+
+        self.client.login(username='staff1', password='StrongPass123!')
+        response = self.client.get(reverse('rfid_console'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'RFID Scanner')
+        self.assertContains(response, '57782315')
+        self.assertContains(response, 'Waiting')
+        self.assertContains(response, 'Jane Borrower')
+        self.assertContains(response, 'Hardware transaction mode')
+        self.assertContains(response, 'Reader Status')
+
+    def test_rfid_recent_scans_reports_hardware_offline_without_listener(self):
+        settings_obj = SystemSettings.load()
+        settings_obj.rfid_reader_port = 'COM3'
+        settings_obj.rfid_reader_last_seen_at = timezone.now() - timedelta(minutes=5)
+        settings_obj.rfid_reader_status = 'listening:serial-reader'
+        settings_obj.rfid_reader_mode = 'transaction'
+        settings_obj.save(update_fields=[
+            'rfid_reader_port',
+            'rfid_reader_last_seen_at',
+            'rfid_reader_status',
+            'rfid_reader_mode',
+            'updated_at',
+        ])
+
+        self.client.login(username='staff1', password='StrongPass123!')
+        response = self.client.get(reverse('rfid_recent_scans'))
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertFalse(payload['hardware']['online'])
+        self.assertEqual(payload['hardware']['label'], 'Offline')
+
+    def test_rfid_recent_scans_shows_available_item_as_access_granted_on_website(self):
+        self.item.rfid_uid = '04628202C12A81'
+        self.item.status = 'Available'
+        self.item.available_quantity = 1
+        self.item.save(update_fields=['rfid_uid', 'status', 'available_quantity', 'updated_at'])
+        RFIDScanLog.objects.create(
+            uid='04628202C12A81',
+            source='serial-reader',
+            target_type='Item',
+            event_type='Blocked',
+            message='No active borrow transaction found for this item.',
+            item=self.item,
+        )
+
+        self.client.login(username='staff1', password='StrongPass123!')
+        response = self.client.get(reverse('rfid_recent_scans'))
+
+        self.assertEqual(response.status_code, 200)
+        scan = response.json()['scans'][0]
+        self.assertEqual(scan['access_result'], 'granted')
+        self.assertEqual(scan['access_result_label'], 'Access Granted')
+        self.assertIn('is available', scan['message'])
+
+    @override_settings(RFID_API_TOKEN='test-token')
+    def test_rfid_transaction_api_logs_hardware_borrow_result_for_website(self):
+        self.borrower.rfid_uid = '57782315'
+        self.borrower.save(update_fields=['rfid_uid', 'updated_at'])
+        self.item.rfid_uid = '1A1597E1'
+        self.item.save(update_fields=['rfid_uid', 'updated_at'])
+
+        response = self.client.post(
+            reverse('rfid_transaction_api'),
+            {
+                'action': 'borrow',
+                'borrower_uid': 'UID: 57 78 23 15',
+                'item_uid': 'UID: 1A 15 97 E1',
+            },
+            HTTP_X_RFID_TOKEN='test-token',
+        )
+
+        self.assertEqual(response.status_code, 201)
+        scan = RFIDScanLog.objects.latest('created_at')
+        self.assertEqual(scan.event_type, 'Borrowed')
+        self.assertEqual(scan.borrower, self.borrower)
+        self.assertEqual(scan.item, self.item)
+        self.assertIsNotNone(scan.transaction)
+
+    @override_settings(RFID_API_TOKEN='test-token')
+    def test_rfid_transaction_api_rejects_manual_identifiers_in_hardware_mode(self):
+        response = self.client.post(
+            reverse('rfid_transaction_api'),
+            {
+                'action': 'borrow',
+                'borrower_id': self.borrower.pk,
+                'item_id': self.item.pk,
+            },
+            HTTP_X_RFID_TOKEN='test-token',
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('requires borrower RFID UID and item RFID UID', response.json()['error'])
+
+    def test_rfid_readiness_check_reports_ready_when_tags_and_port_exist(self):
+        settings_obj = SystemSettings.load()
+        settings_obj.rfid_reader_port = 'COM3'
+        settings_obj.save(update_fields=['rfid_reader_port', 'updated_at'])
+        self.borrower.rfid_uid = '57782315'
+        self.borrower.save(update_fields=['rfid_uid', 'updated_at'])
+        self.item.rfid_uid = '1A1597E1'
+        self.item.save(update_fields=['rfid_uid', 'updated_at'])
+
+        output = StringIO()
+        call_command('rfid_readiness_check', stdout=output)
+
+        value = output.getvalue()
+        self.assertIn('RFID readiness check', value)
+        self.assertIn('[OK] RFID reader port', value)
+        self.assertIn('RFID workflow is ready.', value)
 
     def test_borrower_search_filters_results(self):
         Borrower.objects.create(
@@ -846,6 +1326,7 @@ class SystemFeatureTests(TestCase):
         self.assertContains(response, 'Page not found', status_code=404)
         self.assertContains(response, 'Back to Dashboard', status_code=404)
 
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
     @patch('core.views.send_telegram_message')
     def test_borrow_creates_notification_log_entry(self, mock_send_telegram_message):
         mock_send_telegram_message.return_value = {
@@ -865,12 +1346,14 @@ class SystemFeatureTests(TestCase):
 
         transaction_record = Transaction.objects.get(item=self.item, borrower=self.borrower)
         self.assertRedirects(response, reverse('transaction_receipt', args=[transaction_record.pk]))
+        self.assertEqual(transaction_record.processed_by, self.staff_user)
         self.assertTrue(NotificationLog.objects.filter(
             channel='Telegram',
             event_type='Borrow Transaction Alert',
             status='Sent',
         ).exists())
 
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
     @patch('core.views.send_telegram_message')
     def test_borrow_skips_telegram_when_user_disabled_preference(self, mock_send_telegram_message):
         self.staff_user.profile.notify_by_telegram = False
@@ -898,6 +1381,7 @@ class SystemFeatureTests(TestCase):
     @override_settings(
         EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend',
         DEFAULT_FROM_EMAIL='noreply@example.com',
+        RFID_HARDWARE_ONLY_TRANSACTIONS=False,
     )
     @patch('core.views.send_telegram_message')
     def test_borrow_sends_email_receipt_when_borrower_has_email(self, mock_send_telegram_message):
@@ -930,6 +1414,7 @@ class SystemFeatureTests(TestCase):
             recipient='jane@example.com',
         ).exists())
 
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
     @patch('core.views.send_telegram_message')
     def test_borrow_logs_skipped_email_receipt_without_borrower_email(self, mock_send_telegram_message):
         mock_send_telegram_message.return_value = {
@@ -1160,9 +1645,12 @@ class SystemFeatureTests(TestCase):
         response = self.client.post(reverse('system_settings'), {
             'school_name': 'Smart Campus Hub',
             'school_logo_url': 'https://example.com/logo.png',
+            'default_borrow_duration_days': 1,
             'borrow_limit': 2,
             'overdue_grace_period_days': 1,
             'reminder_days_before_due': 2,
+            'rfid_reader_port': 'COM3',
+            'rfid_reader_baud': 9600,
             'item_categories': 'AV, Lab, Sports',
         })
 
@@ -1259,6 +1747,7 @@ class SystemFeatureTests(TestCase):
         borrower = Borrower.objects.get(school_id='2026-0009')
         self.assertEqual(borrower.email, 'john@example.com')
 
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
     def test_borrow_limit_from_system_settings_is_enforced(self):
         settings_obj = SystemSettings.load()
         settings_obj.borrow_limit = 1
@@ -1293,7 +1782,8 @@ class SystemFeatureTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, 'maximum of 1 active borrow')
 
-    def test_active_transaction_per_item_is_database_enforced(self):
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
+    def test_borrow_view_blocks_unavailable_item(self):
         Transaction.objects.create(
             borrower=self.borrower,
             item=self.item,
@@ -1301,18 +1791,30 @@ class SystemFeatureTests(TestCase):
             status='Borrowed',
             borrowed_condition='Good',
         )
+        self.item.status = 'Borrowed'
+        self.item.available_quantity = 0
+        self.item.save(update_fields=['status', 'available_quantity'])
 
-        with self.assertRaises(IntegrityError):
-            with db_transaction.atomic():
-                Transaction.objects.create(
-                    borrower=self.borrower,
-                    item=self.item,
-                    due_time=timezone.now() + timedelta(days=2),
-                    status='Borrowed',
-                    borrowed_condition='Good',
-                )
+        self.client.login(username='staff1', password='StrongPass123!')
+        response = self.client.post(reverse('borrow_item'), {
+            'borrower': self.borrower.pk,
+            'item': self.item.pk,
+            'due_time': (timezone.localtime() + timedelta(days=1)).strftime('%Y-%m-%dT%H:%M'),
+            'borrowed_condition': 'Good',
+            'notes': 'Should be unavailable',
+        })
 
-    def test_borrow_form_shows_phase_five_guided_flow(self):
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'This item is not available for borrowing.')
+
+    def test_borrow_form_redirects_to_rfid_console_in_hardware_mode(self):
+        self.client.login(username='staff1', password='StrongPass123!')
+        response = self.client.get(reverse('borrow_item'))
+
+        self.assertRedirects(response, reverse('rfid_console'))
+
+    @override_settings(RFID_HARDWARE_ONLY_TRANSACTIONS=False)
+    def test_borrow_form_shows_phase_five_guided_flow_when_manual_fallback_enabled(self):
         self.client.login(username='staff1', password='StrongPass123!')
         response = self.client.get(reverse('borrow_item'))
 

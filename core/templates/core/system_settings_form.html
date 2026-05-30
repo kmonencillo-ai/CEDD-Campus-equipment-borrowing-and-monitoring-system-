@@ -14,6 +14,7 @@
 <div class="settings-layout">
     <nav class="settings-nav" aria-label="Settings sections">
         <a href="#general">General</a>
+        <a href="#hardware">Hardware</a>
         <a href="#users">Users &amp; Roles</a>
         <a href="#notifications">Notifications</a>
         <a href="#data">Data</a>
@@ -76,6 +77,31 @@
                 <button type="submit" class="btn"><svg class="icon"><use href="#icon-settings"></use></svg>Save Settings</button>
             </section>
         </form>
+
+        <section class="panel settings-section" id="hardware">
+            <h3>Hardware Indicators</h3>
+            <div class="page-subtext">Admin reference for RFID LED and buzzer wiring, access feedback, and test commands.</div>
+            <div class="metric-list">
+                <div class="metric-row"><span>Green LED</span><strong>{{ hardware_indicators.green_led_pin }}</strong></div>
+                <div class="metric-row"><span>Red LED</span><strong>{{ hardware_indicators.red_led_pin }}</strong></div>
+                <div class="metric-row"><span>Buzzer</span><strong>{{ hardware_indicators.buzzer_pin }}</strong></div>
+                <div class="metric-row"><span>Access Granted</span><strong>{{ hardware_indicators.granted_signal }}</strong></div>
+                <div class="metric-row"><span>Access Denied</span><strong>{{ hardware_indicators.denied_signal }}</strong></div>
+                <div class="metric-row"><span>RFID Reader</span><strong>{{ hardware_indicators.reader_port }} @ {{ hardware_indicators.baud }}</strong></div>
+            </div>
+            <div class="list-row" style="margin-top: 16px;">
+                <div>
+                    <strong>Indicator test</strong>
+                    <div class="muted">
+                        Stop the RFID listener first, then run
+                        <code>manage.py rfid_feedback_test --port {{ hardware_indicators.reader_port }} --signal granted</code>
+                        or
+                        <code>--signal denied</code>.
+                    </div>
+                </div>
+                <span class="status-badge status-info">Admin</span>
+            </div>
+        </section>
 
         <section class="panel settings-section" id="users">
             <h3>Users &amp; Roles</h3>

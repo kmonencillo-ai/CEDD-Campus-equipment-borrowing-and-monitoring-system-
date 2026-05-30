@@ -91,7 +91,13 @@
             <tr>
                 <td>
                     <div class="identity-cell">
-                        <span class="avatar-initials" aria-hidden="true">{{ user_obj.username|slice:":2"|upper }}</span>
+                        <span class="avatar-initials" aria-hidden="true">
+                            {% if user_obj.profile.profile_photo %}
+                                <img src="{{ user_obj.profile.profile_photo.url }}" alt="">
+                            {% else %}
+                                {{ user_obj.username|slice:":2"|upper }}
+                            {% endif %}
+                        </span>
                         <span>{{ user_obj.get_full_name|default:user_obj.username }}</span>
                     </div>
                 </td>

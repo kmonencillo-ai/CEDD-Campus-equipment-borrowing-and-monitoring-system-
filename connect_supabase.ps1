@@ -16,6 +16,11 @@ if ($DatabaseUrl -notmatch "^postgres(ql)?://") {
     throw "Use the database URI copied from your Supabase project settings."
 }
 
+$ManualProjectRef = "elwtvvlanldfvsmyzvnm"
+if ($DatabaseUrl -match [regex]::Escape($ManualProjectRef)) {
+    throw "This is the manual SDPROJECT Supabase database. Create/copy a NEW Supabase database URL for SDPROJECT 2 hardware mode."
+}
+
 if ($DatabaseUrl -notmatch "(\?|&)sslmode=") {
     if ($DatabaseUrl.Contains("?")) {
         $DatabaseUrl = "${DatabaseUrl}&sslmode=require"
@@ -58,12 +63,11 @@ if (Test-Path $EnvPath) {
     $lines = Get-Content -Path $EnvPath
 }
 
-$escapedDatabaseUrl = $DatabaseUrl.Replace('"', '\"')
 $updated = $false
 $lines = foreach ($line in $lines) {
     if ($line -match "^SUPABASE_DATABASE_URL=") {
         $updated = $true
-        "SUPABASE_DATABASE_URL=""$escapedDatabaseUrl"""
+        "SUPABASE_DATABASE_URL=$DatabaseUrl"
     } elseif ($line -match "^DATABASE_URL=") {
         $null
     } elseif ($line -match "^DJANGO_DB_SSLMODE=") {
@@ -76,7 +80,7 @@ $lines = foreach ($line in $lines) {
 }
 
 if (-not $updated) {
-    $lines += "SUPABASE_DATABASE_URL=""$escapedDatabaseUrl"""
+    $lines += "SUPABASE_DATABASE_URL=$DatabaseUrl"
 }
 
 Set-Content -Path $EnvPath -Value $lines -Encoding UTF8

@@ -34,7 +34,7 @@
     <div class="table-meta">
         <div class="muted">{{ borrowed_total }} active borrowing record{{ borrowed_total|pluralize }}</div>
     </div>
-    <table>
+    <table class="return-table">
         <thead>
             <tr class="{% if transaction.status == 'Overdue' %}overdue-row{% endif %}">
                 <th scope="col">Borrower</th>
@@ -65,9 +65,13 @@
                     {% endif %}
                 </td>
                 <td>
-                    <a href="{% url 'return_item' transaction.pk %}" class="btn btn-danger" aria-label="Process return for {{ transaction.item.item_name }} borrowed by {{ transaction.borrower.full_name }}">
-                        <svg class="icon"><use href="#icon-return"></use></svg>Return
-                    </a>
+                    {% if rfid_hardware_only_transactions %}
+                        <span class="muted">RFID only</span>
+                    {% else %}
+                        <a href="{% url 'return_item' transaction.pk %}" class="btn btn-danger" aria-label="Process return for {{ transaction.item.item_name }} borrowed by {{ transaction.borrower.full_name }}">
+                            <svg class="icon"><use href="#icon-return"></use></svg>Return
+                        </a>
+                    {% endif %}
                 </td>
             </tr>
             {% empty %}

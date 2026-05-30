@@ -1,8 +1,11 @@
 from django.conf import settings
+from django.core.cache import cache
 from django.contrib import messages
 from django.contrib.auth import logout
 from django.shortcuts import redirect
 from django.utils import timezone
+
+from .services import mark_overdue_transactions
 
 
 class SecurityHeadersMiddleware:
@@ -54,5 +57,26 @@ class SessionTimeoutMiddleware:
 
             if not is_exempt:
                 request.session['last_activity'] = current_timestamp
+
+        return self.get_response(request)
+
+
+class OverdueRefreshMiddleware:
+    cache_key = 'core:last-overdue-refresh'
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        interval_seconds = max(int(getattr(settings, 'OVERDUE_REFRESH_INTERVAL_SECONDS', 300)), 0)
+        if interval_seconds:
+            current_timestamp = int(timezone.now().timestamp())
+            last_refresh = cache.get(self.cache_key, 0)
+            if current_timestamp - int(last_refresh or 0) >= interval_seconds:
+                cache.set(self.cache_key, current_timestamp, timeout=interval_seconds)
+                try:
+                    mark_overdue_transactions()
+                except Exception:
+                    cache.delete(self.cache_key)
 
         return self.get_response(request)

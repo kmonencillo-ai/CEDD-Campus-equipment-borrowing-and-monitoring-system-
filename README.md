@@ -22,7 +22,7 @@ A Django-based campus equipment system for Admin and Staff workflows, with Supab
 ## Local Setup
 
 ```powershell
-cd C:\Users\juneh\Documents\SDPROJECT\myproject\myproject
+cd "C:\Users\juneh\Documents\SDPROJECT 2\myproject\myproject"
 ..\..\venv\Scripts\python.exe manage.py migrate
 ..\..\venv\Scripts\python.exe manage.py runserver
 ```
@@ -83,6 +83,40 @@ Backups are written to `backups/`, which is intentionally ignored by Git.
 ## RFID Hardware
 
 The current hardware setup uses RFID with green/red LED and buzzer feedback. See `HARDWARE_RFID_SETUP.md` for wiring, upload, startup, testing commands, and the RFID readiness check.
+
+## Demo Database
+
+This repository includes a sanitized demo SQLite database:
+
+```text
+demo_hardware_rfid.sqlite3
+```
+
+It contains demo users, demo borrowers, demo RFID UIDs, demo equipment, and one active borrow transaction. It does not contain the local private database used during development.
+
+Demo login:
+
+```text
+Admin: demo_admin / DemoAdmin123!
+Staff: demo_staff / DemoStaff123!
+```
+
+To run with the demo database:
+
+```powershell
+$env:SUPABASE_DATABASE_URL=''
+$env:DJANGO_SQLITE_NAME='demo_hardware_rfid.sqlite3'
+..\..\venv\Scripts\python.exe manage.py runserver
+```
+
+To recreate the demo database:
+
+```powershell
+$env:SUPABASE_DATABASE_URL=''
+$env:DJANGO_SQLITE_NAME='demo_hardware_rfid.sqlite3'
+..\..\venv\Scripts\python.exe manage.py migrate
+..\..\venv\Scripts\python.exe manage.py seed_demo_database --reset
+```
 
 ## GitHub Safety
 
